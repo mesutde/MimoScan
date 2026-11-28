@@ -504,7 +504,7 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $sc = $sh.CreateShortcut($lnk); \
              $sc.TargetPath = '{exe_esc}'; \
              $sc.WorkingDirectory = '{dir_esc}'; \
-             $sc.Description = 'MimoScan v0.2.0 Local Full-Text Search'; \
+             $sc.Description = 'MimoScan v0.3.0 Local Full-Text Search'; \
              $sc.Save(); \
              Write-Output $lnk"
         );

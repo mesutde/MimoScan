@@ -605,7 +605,7 @@ export function App() {
     searchResp !== null && records.length < searchResp.totalHits;
   const allSelected =
     records.length > 0 && records.every((r) => selectedFids.has(r.fid));
-  const versionStr = status?.version || "0.2.0";
+  const versionStr = status?.version || "0.3.0";
 
   return (
     <div className="app-shell">

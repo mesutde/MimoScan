@@ -15,7 +15,7 @@ export function detectDefaultLang(): Lang {
 
 export const TRANSLATIONS = {
   tr: {
-    appTitle: "MimoScan v0.2.0 — Yerel Tam Metin Arama",
+    appTitle: "MimoScan v0.3.0 — Yerel Tam Metin Arama",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Motoru",
     searchPlaceholder:
       'Ara (Ctrl+K)... örn: mesut,, demirci veya name:rehber "ifade"',
@@ -263,7 +263,7 @@ export const TRANSLATIONS = {
     colDetail: "Dosya / Detay",
   },
   en: {
-    appTitle: "MimoScan v0.2.0 — Local Full-Text Search",
+    appTitle: "MimoScan v0.3.0 — Local Full-Text Search",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Engine",
     searchPlaceholder:
       'Search (Ctrl+K)... e.g. mesut,, demirci or name:contacts "phrase"',

@@ -430,7 +430,7 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), Strin
 
     let mut builder = TrayIconBuilder::with_id("mimoscan-tray")
         .menu(&menu)
-        .tooltip("MimoScan v0.2.0 — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)")
+        .tooltip("MimoScan v0.3.0 — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -495,7 +495,7 @@ pub fn run() {
     }));
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    append_log("MimoScan v0.2.0 başlatılıyor...");
+    append_log("MimoScan v0.3.0 başlatılıyor...");
 
     #[cfg(windows)]
     if !handle_existing_instance_prompt(start_minimized) {

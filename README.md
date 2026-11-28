@@ -1,9 +1,9 @@
-# MimoScan v0.2.0
+# MimoScan v0.3.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
@@ -52,7 +52,7 @@
 
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.2.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.3.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
 
