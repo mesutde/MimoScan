@@ -362,6 +362,43 @@ fn start_global_hotkey_listener(handle: tauri::AppHandle) {
     });
 }
 
+#[cfg(windows)]
+fn show_tray_minimized_notice() {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::AtomicBool;
+    static BALLOON_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    if BALLOON_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.Visible = $true
+$n.BalloonTipTitle = 'MimoScan Görev Çubuğu Tepsisinde'
+$n.BalloonTipText = 'Buradayım! Arama yapmak için simgeye tıklayın (Ctrl+Alt+F). İsterseniz sağ tıklayıp tamamen kapatabilirsiniz.'
+$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+$n.ShowBalloonTip(4500)
+Start-Sleep -Milliseconds 5000
+$n.Visible = $false
+$n.Dispose()
+"#;
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        BALLOON_ACTIVE.store(false, Ordering::SeqCst);
+    });
+}
+
 fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), String> {
     let show_item = MenuItem::with_id(app, "show", "Pencereyi Göster / Öne Getir", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -468,8 +505,13 @@ pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .on_window_event(|_window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                #[cfg(windows)]
+                show_tray_minimized_notice();
+            } else if matches!(event, WindowEvent::Destroyed) {
                 remove_instance_lock();
             }
         })

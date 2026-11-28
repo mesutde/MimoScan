@@ -32,6 +32,10 @@ export const TRANSLATIONS = {
     close: "Kapat",
     opDoubleComma:
       "Çift virgül ile ayrılan terimleri ayrı ayrı arayıp tek listede birleştirir (tek virgül metnin parçası sayılır)",
+    opTripleDash:
+      "Aynı belgede her iki ifade de geçmeli (örn. mesut---demirci)",
+    opTripleBang:
+      "Belgede bu ifadelerin hiçbiri geçmemeli (örn. mesut!!!demirci)",
     opNamePath: "Dosya adı veya klasör yolu içinde filtrele",
     opAnd: "VE (AND) — iki terim de geçmeli",
     opOr: "VEYA (OR) — en az biri geçmeli",
@@ -46,6 +50,9 @@ export const TRANSLATIONS = {
     ocrOn: "OCR: Açık",
     ocrOff: "OCR: Kapalı",
     folders: "Klasörler",
+    settingsBtn: "Ayarlar",
+    foldersModalTitle: "İndekslenen Klasörler",
+    settingsModalTitle: "OCR, Büyük Dosya, Web Sunucu & Ayarlar",
     darkTheme: "Koyu Tema",
     lightTheme: "Açık Tema",
     catAll: "Tümü",
@@ -112,7 +119,7 @@ export const TRANSLATIONS = {
     watchOff: "Canlı İzleme: Kapalı",
     apiOn: "Web / HTTP: Açık",
     dedicationHtml:
-      "Bu yazılım, Kamuran Hanım'ın belgelerine ve arşivine kolayca ulaşabilmesi için iyi niyetle ve sevgiyle geliştirilmiştir. Herkesin ücretsiz kullanımına sunulan bu çalışmanın hayırlı işlere vesile olmasını dileriz. Allah kendisine sağlık, afiyet ve huzur versin. Dualarınızı eksik etmeyin.",
+      "Bu yazılım, Kamuran Hanım'ın belgelerine ve arşivine kolayca ulaşabilmesi için gönülden gelen bir istek ve faydalı olabilme düşüncesiyle geliştirilmiştir.\nHerkesin ücretsiz kullanımına sunulan bu çalışmanın hayırlı işlere vesile olmasını dileriz. Allah kendisine sağlık, afiyet ve huzur versin. Dualarınızı eksik etmeyin.",
     // Table columns
     thName: "Dosya Adı",
     thExt: "Tür",
@@ -273,6 +280,10 @@ export const TRANSLATIONS = {
     close: "Close",
     opDoubleComma:
       "Double comma separates independent queries into one list (single comma stays literal)",
+    opTripleDash:
+      "Both terms must appear in the same document (AND, e.g. mesut---demirci)",
+    opTripleBang:
+      "Neither term may appear in the document (NOR, e.g. mesut!!!demirci)",
     opNamePath: "Filter by file name or directory path",
     opAnd: "AND — both terms must match",
     opOr: "OR — either term matches",
@@ -287,6 +298,9 @@ export const TRANSLATIONS = {
     ocrOn: "OCR: On",
     ocrOff: "OCR: Off",
     folders: "Folders",
+    settingsBtn: "Settings",
+    foldersModalTitle: "Indexed Folders",
+    settingsModalTitle: "OCR, Large Files, Web Server & Settings",
     darkTheme: "Dark Theme",
     lightTheme: "Light Theme",
     catAll: "All",
@@ -352,7 +366,7 @@ export const TRANSLATIONS = {
     watchOff: "Live Watch: Off",
     apiOn: "Web / HTTP: On",
     dedicationHtml:
-      "This software was developed with goodwill and love so that Kamuran Hanım can easily access her documents and archives. Offered free for everyone's benefit — wishing her health, well-being, and peace.",
+      "This software was created with sincere dedication and a wish to be genuinely helpful so Kamuran Hanım can easily reach her documents and archives.\nOffered free for everyone's benefit — may it serve good causes, and may God grant her health, well-being, and peace.",
     // Table columns
     thName: "Name",
     thExt: "Type",

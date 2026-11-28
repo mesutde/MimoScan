@@ -22,6 +22,7 @@ import {
   Regex as RegexIcon,
   ScanText,
   Search,
+  Settings,
   Sparkles,
   Star,
   Sun,
@@ -32,6 +33,7 @@ import { api } from "./api";
 import { FoldersModal } from "./components/FoldersModal";
 import { HighlightBySpans } from "./components/HighlightText";
 import { formatBytes, formatDate, PreviewPane } from "./components/PreviewPane";
+import { SettingsModal } from "./components/SettingsModal";
 import { StatsModal } from "./components/StatsModal";
 import { SyncLogModal } from "./components/SyncLogModal";
 import { detectDefaultLang, type Lang, TRANSLATIONS } from "./i18n";
@@ -50,9 +52,9 @@ import type {
 } from "./types";
 
 const EXAMPLE_QUERIES = [
-  "mesut,, demirci,, bisiklet",
-  "ARCTURUS",
-  "davetname",
+  "mesut---demirci",
+  "mesut!!!taslak",
+  "mesut,, demirci,, davetname",
   "0505[\\s-]330",
 ];
 
@@ -107,6 +109,7 @@ export function App() {
   const [reindexingFile, setReindexingFile] = useState(false);
 
   const [foldersModalOpen, setFoldersModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -788,6 +791,10 @@ export function App() {
               <div className="syntax-grid">
                 <code>a,, b</code>
                 <span>{t.opDoubleComma}</span>
+                <code>a---b</code>
+                <span>{t.opTripleDash}</span>
+                <code>a!!!b</code>
+                <span>{t.opTripleBang}</span>
                 <code>name:x path:y</code>
                 <span>{t.opNamePath}</span>
                 <code>&amp;</code>
@@ -844,6 +851,13 @@ export function App() {
             onClick={() => setFoldersModalOpen(true)}
           >
             <FolderCog size={15} /> {t.folders} ({roots.length})
+          </button>
+          <button
+            className="btn"
+            onClick={() => setSettingsModalOpen(true)}
+            title={t.settingsModalTitle}
+          >
+            <Settings size={15} /> {t.settingsBtn}
           </button>
           <button
             className="btn btn-sm"
@@ -1424,7 +1438,7 @@ export function App() {
               {status.httpApiRunning && (
                 <button
                   className="watch-on status-click-btn"
-                  onClick={() => setFoldersModalOpen(true)}
+                  onClick={() => setSettingsModalOpen(true)}
                   title={status.httpLanUrl || status.httpApiUrl}
                 >
                   {t.apiOn}
@@ -1441,39 +1455,45 @@ export function App() {
         </div>
       </footer>
 
+      <FoldersModal
+        open={foldersModalOpen}
+        onClose={() => setFoldersModalOpen(false)}
+        roots={roots}
+        dbDir={status?.dbDir ?? ""}
+        dbPath={status?.dbPath ?? ""}
+        dbFileBytes={status?.dbFileBytes ?? 0}
+        syncRunning={progress.running}
+        lang={lang}
+        t={t}
+        onAddFolder={handleAddFolder}
+        onToggleRoot={async (id, enabled) => {
+          await api.toggleIndexRoot(id, enabled);
+          refreshMetadata();
+        }}
+        onRemoveRoot={async (id) => {
+          await api.removeIndexRoot(id);
+          refreshMetadata();
+        }}
+        onSyncRoot={(path) => api.syncIndex(path)}
+        onOpenDbDir={(dir) =>
+          api.openFolder(dir).catch((e) => alert(String(e)))
+        }
+      />
+
       {settings && (
-        <FoldersModal
-          open={foldersModalOpen}
-          onClose={() => setFoldersModalOpen(false)}
-          roots={roots}
+        <SettingsModal
+          open={settingsModalOpen}
+          onClose={() => setSettingsModalOpen(false)}
           settings={settings}
-          dbDir={status?.dbDir ?? ""}
-          dbPath={status?.dbPath ?? ""}
-          dbFileBytes={status?.dbFileBytes ?? 0}
           httpApiRunning={status?.httpApiRunning ?? false}
           httpApiUrl={status?.httpApiUrl ?? ""}
           httpLanUrl={status?.httpLanUrl ?? ""}
           availableOcrEngines={status?.availableOcrEngines ?? []}
-          syncRunning={progress.running}
-          lang={lang}
           t={t}
-          onAddFolder={handleAddFolder}
-          onToggleRoot={async (id, enabled) => {
-            await api.toggleIndexRoot(id, enabled);
-            refreshMetadata();
-          }}
-          onRemoveRoot={async (id) => {
-            await api.removeIndexRoot(id);
-            refreshMetadata();
-          }}
-          onSyncRoot={(path) => api.syncIndex(path)}
           onSaveSettings={async (next) => {
             await api.updateSettings(next);
             refreshMetadata();
           }}
-          onOpenDbDir={(dir) =>
-            api.openFolder(dir).catch((e) => alert(String(e)))
-          }
         />
       )}
 

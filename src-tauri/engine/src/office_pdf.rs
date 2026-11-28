@@ -1,4 +1,4 @@
-use crate::extractor::{ExtractedDocument, ExtractionOutcome};
+use crate::extractor::{repair_turkish_mojibake, ExtractedDocument, ExtractionOutcome};
 use crate::ocr;
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1254;
@@ -94,7 +94,8 @@ fn make_doc(raw: String, encoding: &str) -> Option<ExtractedDocument> {
     } else {
         raw
     };
-    let trimmed = normalized.trim();
+    let repaired = repair_turkish_mojibake(normalized);
+    let trimmed = repaired.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -898,13 +899,13 @@ fn extract_legacy_ole2(ext: &str, bytes: &[u8]) -> Option<ExtractedDocument> {
             let mut sbytes = Vec::new();
             if stream.read_to_end(&mut sbytes).is_ok() {
                 let u16_runs = extract_utf16le_runs(&sbytes, 4);
-                let ascii_runs = extract_ascii_runs(&sbytes, 5);
+                let ansi_runs = extract_win1254_runs(&sbytes, 5);
                 if !u16_runs.is_empty() {
                     collected.push_str(&u16_runs);
                     collected.push('\n');
                 }
-                if !ascii_runs.is_empty() {
-                    collected.push_str(&ascii_runs);
+                if !ansi_runs.is_empty() {
+                    collected.push_str(&ansi_runs);
                     collected.push('\n');
                 }
             }
@@ -931,7 +932,7 @@ fn extract_onenote(bytes: &[u8]) -> Option<ExtractedDocument> {
 }
 
 fn extract_eml(bytes: &[u8]) -> Option<ExtractedDocument> {
-    let raw = String::from_utf8_lossy(bytes);
+    let raw = decode_bytes_turkish_smart("", bytes);
     let normalized = raw.replace("\r\n", "\n");
     let (headers_raw, body_raw) = normalized
         .split_once("\n\n")
@@ -976,7 +977,7 @@ fn extract_eml(bytes: &[u8]) -> Option<ExtractedDocument> {
     if let Some(b) = boundary {
         extract_mime_parts(body_raw, &b, &mut out);
     } else {
-        let decoded = decode_mime_body(body_raw, &top_encoding);
+        let decoded = decode_mime_body(body_raw, &top_encoding, &top_ct);
         if top_ct.contains("text/html") {
             out.push_str(&strip_html_tags(&decoded));
         } else {
@@ -1015,10 +1016,10 @@ fn extract_mime_parts(body: &str, boundary: &str, out: &mut String) {
         if let Some(nb) = nested_boundary {
             extract_mime_parts(p_body, &nb, out);
         } else if ct.is_empty() || ct.contains("text/plain") {
-            out.push_str(&decode_mime_body(p_body, &cte));
+            out.push_str(&decode_mime_body(p_body, &cte, &ct));
             out.push('\n');
         } else if ct.contains("text/html") {
-            let decoded = decode_mime_body(p_body, &cte);
+            let decoded = decode_mime_body(p_body, &cte, &ct);
             out.push_str(&strip_html_tags(&decoded));
             out.push('\n');
         }
@@ -1036,13 +1037,24 @@ fn extract_mime_boundary(ct: &str) -> Option<String> {
     }
 }
 
-fn decode_mime_body(body: &str, cte: &str) -> String {
+fn decode_bytes_turkish_smart(charset_hint: &str, bytes: &[u8]) -> String {
+    let lower = charset_hint.to_ascii_lowercase();
+    if lower.contains("8859-9") || lower.contains("1254") || lower.contains("latin5") || lower.contains("turkish") {
+        return WINDOWS_1254.decode(bytes).0.into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(utf8) => utf8.to_string(),
+        Err(_) => WINDOWS_1254.decode(bytes).0.into_owned(),
+    }
+}
+
+fn decode_mime_body(body: &str, cte: &str, content_type: &str) -> String {
     if cte.contains("base64") {
         let bytes = decode_base64(body);
-        String::from_utf8_lossy(&bytes).into_owned()
+        decode_bytes_turkish_smart(content_type, &bytes)
     } else if cte.contains("quoted-printable") {
         let bytes = decode_quoted_printable(body);
-        String::from_utf8_lossy(&bytes).into_owned()
+        decode_bytes_turkish_smart(content_type, &bytes)
     } else {
         body.to_string()
     }
@@ -1060,16 +1072,16 @@ fn decode_rfc2047(input: &str) -> String {
         if let Some(end) = after.find("?=") {
             let token = &after[..end];
             let mut parts = token.splitn(3, '?');
-            if let (Some(_charset), Some(enc), Some(payload)) =
+            if let (Some(charset), Some(enc), Some(payload)) =
                 (parts.next(), parts.next(), parts.next())
             {
                 if enc.eq_ignore_ascii_case("B") {
                     let bytes = decode_base64(payload);
-                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.push_str(&decode_bytes_turkish_smart(charset, &bytes));
                 } else if enc.eq_ignore_ascii_case("Q") {
                     let qp = payload.replace('_', " ");
                     let bytes = decode_quoted_printable(&qp);
-                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.push_str(&decode_bytes_turkish_smart(charset, &bytes));
                 } else {
                     out.push_str(payload);
                 }
@@ -1607,12 +1619,52 @@ fn strip_html_tags(html: &str) -> String {
         }
     }
 
-    out.replace("&nbsp;", " ")
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let basic = input
+        .replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&ccedil;", "ç")
+        .replace("&Ccedil;", "Ç")
+        .replace("&ouml;", "ö")
+        .replace("&Ouml;", "Ö")
+        .replace("&uuml;", "ü")
+        .replace("&Uuml;", "Ü");
+
+    if !basic.contains("&#") {
+        return basic;
+    }
+    let mut out = String::with_capacity(basic.len());
+    let mut rest = basic.as_str();
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';') {
+            if semi <= 8 {
+                let code_str = &after[..semi];
+                let code_opt = if let Some(hex) = code_str.strip_prefix('x').or_else(|| code_str.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    code_str.parse::<u32>().ok()
+                };
+                if let Some(ch) = code_opt.and_then(char::from_u32) {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_utf8_runs(bytes: &[u8], min_chars: usize) -> String {
@@ -1703,27 +1755,42 @@ fn extract_utf16le_runs(bytes: &[u8], min_chars: usize) -> String {
     out
 }
 
-fn extract_ascii_runs(bytes: &[u8], min_chars: usize) -> String {
+fn is_win1254_text_byte(b: u8) -> bool {
+    (0x20..=0x7E).contains(&b)
+        || b == b'\t'
+        || matches!(
+            b,
+            0xC7 | 0xD0 | 0xD6 | 0xDC | 0xDD | 0xDE | 0xE7 | 0xF0 | 0xF6 | 0xFC | 0xFD | 0xFE
+        )
+}
+
+fn extract_win1254_runs(bytes: &[u8], min_chars: usize) -> String {
     let mut out = String::new();
     let mut run = Vec::new();
     for &b in bytes {
-        if (0x20..=0x7E).contains(&b) || b == b'\t' {
+        if is_win1254_text_byte(b) {
             run.push(b);
         } else {
-            if run.len() >= min_chars && run.iter().any(|c| c.is_ascii_alphabetic()) {
-                if let Ok(s) = std::str::from_utf8(&run) {
-                    out.push_str(s.trim());
-                    out.push('\n');
-                }
+            if run.len() >= min_chars
+                && run
+                    .iter()
+                    .any(|c| c.is_ascii_alphabetic() || *c >= 0xC0)
+            {
+                let (decoded, _, _) = WINDOWS_1254.decode(&run);
+                out.push_str(decoded.trim());
+                out.push('\n');
             }
             run.clear();
         }
     }
-    if run.len() >= min_chars && run.iter().any(|c| c.is_ascii_alphabetic()) {
-        if let Ok(s) = std::str::from_utf8(&run) {
-            out.push_str(s.trim());
-            out.push('\n');
-        }
+    if run.len() >= min_chars
+        && run
+            .iter()
+            .any(|c| c.is_ascii_alphabetic() || *c >= 0xC0)
+    {
+        let (decoded, _, _) = WINDOWS_1254.decode(&run);
+        out.push_str(decoded.trim());
+        out.push('\n');
     }
     out
 }

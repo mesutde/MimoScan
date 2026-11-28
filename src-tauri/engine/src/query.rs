@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledQuery {
     pub fts_match: Option<String>,
+    pub exclude_fts_match: Option<String>,
     pub name_filters: Vec<String>,
     pub path_filters: Vec<String>,
     pub positive_terms: Vec<String>,
@@ -90,8 +91,10 @@ pub fn fold_with_utf16_map(input: &str) -> (String, Vec<(usize, usize)>) {
     (folded, map)
 }
 
-fn split_unquoted_double_commas(raw: &str) -> Vec<String> {
+fn split_unquoted_sep(raw: &str, sep: &str) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
+    let sep_chars: Vec<char> = sep.chars().collect();
+    let sep_len = sep_chars.len();
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -103,8 +106,13 @@ fn split_unquoted_double_commas(raw: &str) -> Vec<String> {
             in_quotes = !in_quotes;
             current.push(ch);
             i += 1;
-        } else if ch == ',' && !in_quotes && chars.get(i + 1) == Some(&',') {
-            while i < chars.len() && chars[i] == ',' {
+        } else if !in_quotes
+            && sep_len > 0
+            && i + sep_len <= chars.len()
+            && chars[i..i + sep_len] == sep_chars[..]
+        {
+            let sep_ch = sep_chars[0];
+            while i < chars.len() && chars[i] == sep_ch {
                 i += 1;
             }
             let t = current.trim().to_string();
@@ -209,13 +217,30 @@ pub fn compile_anytxt_query(raw: &str) -> Result<CompiledQuery, String> {
         }
         return Ok(CompiledQuery {
             fts_match: None,
+            exclude_fts_match: None,
             name_filters,
             path_filters,
             positive_terms: Vec::new(),
         });
     }
 
-    let segments = split_unquoted_double_commas(&clean_fts_raw);
+    let nor_segments = split_unquoted_sep(&clean_fts_raw, "!!!");
+    if nor_segments.len() >= 2 {
+        let mut ex_clauses = Vec::new();
+        for seg in nor_segments {
+            let (fts, _terms) = compile_single_clause(&seg, false)?;
+            ex_clauses.push(format!("( {fts} )"));
+        }
+        return Ok(CompiledQuery {
+            fts_match: None,
+            exclude_fts_match: Some(ex_clauses.join(" OR ")),
+            name_filters,
+            path_filters,
+            positive_terms: Vec::new(),
+        });
+    }
+
+    let segments = split_unquoted_sep(&clean_fts_raw, ",,");
     if segments.is_empty() {
         return Err("Geçerli bir arama terimi girin.".to_string());
     }
@@ -224,6 +249,7 @@ pub fn compile_anytxt_query(raw: &str) -> Result<CompiledQuery, String> {
         let single = compile_single_clause(&segments[0], false)?;
         return Ok(CompiledQuery {
             fts_match: Some(single.0),
+            exclude_fts_match: None,
             name_filters,
             path_filters,
             positive_terms: single.1,
@@ -247,6 +273,7 @@ pub fn compile_anytxt_query(raw: &str) -> Result<CompiledQuery, String> {
 
     Ok(CompiledQuery {
         fts_match: Some(fts_clauses.join(" OR ")),
+        exclude_fts_match: None,
         name_filters,
         path_filters,
         positive_terms: all_terms,
@@ -264,7 +291,10 @@ pub fn compile_comprehensive_prefix_query(raw: &str) -> Result<CompiledQuery, St
     if clean_fts_raw.is_empty() {
         return Err("Prefix yedeği gerekmiyor.".to_string());
     }
-    let segments = split_unquoted_double_commas(&clean_fts_raw);
+    if split_unquoted_sep(&clean_fts_raw, "!!!").len() >= 2 {
+        return Err("Hariç tutma sorgusunda prefix yedeği uygulanmaz.".to_string());
+    }
+    let segments = split_unquoted_sep(&clean_fts_raw, ",,");
     if segments.is_empty() {
         return Err("Geçerli terim yok.".to_string());
     }
@@ -272,6 +302,7 @@ pub fn compile_comprehensive_prefix_query(raw: &str) -> Result<CompiledQuery, St
         let single = compile_single_clause(&segments[0], true)?;
         return Ok(CompiledQuery {
             fts_match: Some(single.0),
+            exclude_fts_match: None,
             name_filters,
             path_filters,
             positive_terms: single.1,
@@ -292,6 +323,7 @@ pub fn compile_comprehensive_prefix_query(raw: &str) -> Result<CompiledQuery, St
     }
     Ok(CompiledQuery {
         fts_match: Some(fts_clauses.join(" OR ")),
+        exclude_fts_match: None,
         name_filters,
         path_filters,
         positive_terms: all_terms,
@@ -412,11 +444,22 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                     tokens.push(Token::Phrase(phrase));
                 }
             }
+            '-' if chars.get(i + 1) == Some(&'-') && chars.get(i + 2) == Some(&'-') => {
+                while i < chars.len() && chars[i] == '-' {
+                    i += 1;
+                }
+                tokens.push(Token::And);
+            }
             _ => {
                 let mut buf = String::new();
                 while i < chars.len() {
                     let c = chars[i];
-                    if c.is_whitespace() || matches!(c, '&' | '|' | '!' | '(' | ')' | '"') {
+                    if c.is_whitespace()
+                        || matches!(c, '&' | '|' | '!' | '(' | ')' | '"')
+                        || (c == '-'
+                            && chars.get(i + 1) == Some(&'-')
+                            && chars.get(i + 2) == Some(&'-'))
+                    {
                         break;
                     }
                     buf.push(c);
@@ -673,5 +716,21 @@ mod tests {
     #[test]
     fn rejects_leading_not() {
         assert!(compile_anytxt_query("!temp").is_err());
+    }
+
+    #[test]
+    fn compiles_triple_dash_and_triple_bang_nor() {
+        let both = compile_anytxt_query("mesut---demirci").unwrap();
+        assert_eq!(both.fts_match.as_deref(), Some("\"mesut\" AND \"demirci\""));
+        assert_eq!(both.exclude_fts_match, None);
+        assert_eq!(both.positive_terms, vec!["mesut", "demirci"]);
+
+        let neither = compile_anytxt_query("mesut!!!demirci").unwrap();
+        assert_eq!(neither.fts_match, None);
+        assert_eq!(
+            neither.exclude_fts_match.as_deref(),
+            Some("( \"mesut\" ) OR ( \"demirci\" )")
+        );
+        assert!(neither.positive_terms.is_empty());
     }
 }

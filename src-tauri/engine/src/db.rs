@@ -1266,6 +1266,7 @@ impl IndexDb {
         let first = self.run_fts_compiled(req, compiled.clone(), started)?;
         if first.total_hits == 0
             && first.query_error.is_none()
+            && compiled.exclude_fts_match.is_none()
             && !req.query.contains('*')
             && !req.query.contains('"')
             && !req.query.contains("NEAR/")
@@ -1308,6 +1309,14 @@ impl IndexDb {
             base_binds.push(Value::Text(fts.clone()));
         } else {
             base_clauses.push("1=1".to_string());
+        }
+
+        if let Some(ref ex_fts) = compiled.exclude_fts_match {
+            let idx = base_binds.len() + 1;
+            base_clauses.push(format!(
+                "f.fid NOT IN (SELECT rowid FROM files_dic WHERE files_dic MATCH ?{idx})"
+            ));
+            base_binds.push(Value::Text(ex_fts.clone()));
         }
 
         for nf in &compiled.name_filters {
@@ -1522,6 +1531,9 @@ impl IndexDb {
 
         let display_query = compiled.fts_match.unwrap_or_else(|| {
             let mut p = Vec::new();
+            if let Some(ref ex) = compiled.exclude_fts_match {
+                p.push(format!("NOT ({ex})"));
+            }
             for n in &compiled.name_filters {
                 p.push(format!("name:{n}"));
             }
@@ -2705,6 +2717,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(comma_res.total_hits, 2);
+
+        let triple_dash = db
+            .search(&SearchRequest {
+                query: "mesut---demirci".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(triple_dash.total_hits, 1);
+
+        let triple_bang = db
+            .search(&SearchRequest {
+                query: "mesut!!!demirci".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(triple_bang.total_hits, 1);
+        assert_eq!(triple_bang.records[0].name, "draft.txt");
 
         let re_res = db
             .search(&SearchRequest {

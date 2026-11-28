@@ -183,6 +183,23 @@ pub fn extract_bytes_by_ext(
         (cow.into_owned(), "UTF-16BE".to_string())
     } else {
         let probe_len = buf.len().min(8192);
+        if let Some((enc_label, utf16_text)) = detect_unbommed_utf16(buf) {
+            let normalized = if utf16_text.contains("\r\n") {
+                utf16_text.replace("\r\n", "\n")
+            } else {
+                utf16_text
+            };
+            let cleaned = repair_turkish_mojibake(normalized);
+            if cleaned.trim().is_empty() {
+                return ExtractionOutcome::Skipped("Dosyada metin içeriği yok (sadece boşluk)".to_string());
+            }
+            let line_count = cleaned.lines().count().max(1);
+            return ExtractionOutcome::Extracted(ExtractedDocument {
+                text: cleaned,
+                encoding: enc_label.to_string(),
+                line_count,
+            });
+        }
         if buf[..probe_len].contains(&0u8) {
             return ExtractionOutcome::Skipped(
                 "İkili (binary) içerik tespit edildi".to_string(),
@@ -190,15 +207,12 @@ pub fn extract_bytes_by_ext(
         }
 
         match std::str::from_utf8(buf) {
-            Ok(utf8) => (utf8.to_owned(), "UTF-8".to_string()),
+            Ok(utf8) => (repair_turkish_mojibake(utf8.to_owned()), "UTF-8".to_string()),
             Err(_) => {
-                let (cow_tr, _, had_errors_tr) = WINDOWS_1254.decode(buf);
-                if !had_errors_tr {
-                    (cow_tr.into_owned(), "Windows-1254".to_string())
-                } else {
-                    let (cow_latin, _, _) = WINDOWS_1252.decode(buf);
-                    (cow_latin.into_owned(), "Windows-1252".to_string())
-                }
+                // Always prefer Turkish Windows-1254 (ISO-8859-9) over Windows-1252 so ğ/ş/ı/İ never turn into ð/þ/ý
+                let (cow_tr, _, _) = WINDOWS_1254.decode(buf);
+                let _ = WINDOWS_1252;
+                (repair_turkish_mojibake(cow_tr.into_owned()), "Windows-1254".to_string())
             }
         }
     };
@@ -219,6 +233,80 @@ pub fn extract_bytes_by_ext(
         encoding: enc_name,
         line_count,
     })
+}
+
+fn detect_unbommed_utf16(buf: &[u8]) -> Option<(&'static str, String)> {
+    if buf.len() < 8 || buf.len() % 2 != 0 {
+        return None;
+    }
+    let sample_len = buf.len().min(512) & !1;
+    let pairs = sample_len / 2;
+    let mut odd_zeros = 0usize;
+    let mut even_zeros = 0usize;
+    for chunk in buf[..sample_len].chunks_exact(2) {
+        if chunk[0] == 0 && chunk[1] != 0 {
+            even_zeros += 1;
+        } else if chunk[1] == 0 && chunk[0] != 0 {
+            odd_zeros += 1;
+        }
+    }
+    if odd_zeros * 10 >= pairs * 4 && even_zeros == 0 {
+        let (cow, _, _) = UTF_16LE.decode(buf);
+        let s = cow.into_owned();
+        if s.chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).count() >= 4 {
+            return Some(("UTF-16LE", s));
+        }
+    }
+    if even_zeros * 10 >= pairs * 4 && odd_zeros == 0 {
+        let (cow, _, _) = UTF_16BE.decode(buf);
+        let s = cow.into_owned();
+        if s.chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).count() >= 4 {
+            return Some(("UTF-16BE", s));
+        }
+    }
+    None
+}
+
+/// Repairs classic Turkish mojibake patterns:
+/// 1) UTF-8 bytes misread as Windows-1254/1252 (`ÅŸ` -> `ş`, `Ä±` -> `ı`, `Ä°` -> `İ`, `Ã§` -> `ç`, etc.)
+/// 2) Windows-1254 bytes misread as Windows-1252 (`þ` -> `ş`, `ð` -> `ğ`, `ý` -> `ı`, `Þ` -> `Ş`, `Ð` -> `Ğ`, `Ý` -> `İ`)
+pub fn repair_turkish_mojibake(text: String) -> String {
+    let has_native_tr = text.contains('ş') || text.contains('ğ') || text.contains('ı') || text.contains('İ');
+    let mut out = text;
+
+    if out.contains("ÅŸ")
+        || out.contains("Ä±")
+        || out.contains("Ä°")
+        || out.contains("ÄŸ")
+        || out.contains("Åž")
+        || out.contains("Äž")
+    {
+        out = out
+            .replace("ÅŸ", "ş")
+            .replace("Åž", "Ş")
+            .replace("Ä±", "ı")
+            .replace("Ä°", "İ")
+            .replace("ÄŸ", "ğ")
+            .replace("Äž", "Ğ")
+            .replace("Ã§", "ç")
+            .replace("Ã‡", "Ç")
+            .replace("Ã¶", "ö")
+            .replace("Ã–", "Ö")
+            .replace("Ã¼", "ü")
+            .replace("Ãœ", "Ü");
+    }
+
+    if !has_native_tr && (out.contains('þ') || out.contains('ð') || out.contains('ý') || out.contains('Þ') || out.contains('Ð') || out.contains('Ý')) {
+        out = out
+            .replace('þ', "ş")
+            .replace('Þ', "Ş")
+            .replace('ð', "ğ")
+            .replace('Ð', "Ğ")
+            .replace('ý', "ı")
+            .replace('Ý', "İ");
+    }
+
+    out
 }
 
 pub fn extract_text_with_reason(

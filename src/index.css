@@ -2206,6 +2206,6 @@ body,
 }
 
 .bottom-dedication-content span {
-  white-space: normal;
-  line-height: 1.35;
+  white-space: pre-line;
+  line-height: 1.4;
 }
