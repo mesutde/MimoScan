@@ -1,3 +1,6 @@
+<img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
+
+
 # MimoScan v0.3.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
