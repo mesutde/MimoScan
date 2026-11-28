@@ -1,0 +1,27 @@
+# Dependencies & Frontend build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts (releases are uploaded to GitHub Releases)
+src-tauri/target/
+target/
+
+# User index databases, logs, locks & personal search data (NEVER commit!)
+AnytextIndex/
+MimoScanIndex/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.lock
+*.log
+
+# OS & Editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
