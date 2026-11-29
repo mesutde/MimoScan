@@ -2209,3 +2209,148 @@ body,
   white-space: pre-line;
   line-height: 1.4;
 }
+
+.btn-icon-only {
+  padding: 6px 9px;
+  min-width: 34px;
+  justify-content: center;
+}
+
+.category-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stats-inline-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.search-mode-select {
+  max-width: 210px;
+}
+
+.prefix-match-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  white-space: nowrap;
+}
+
+.merge-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.merge-top-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.merge-drop-banner {
+  padding: 10px 14px;
+  border: 1px dashed var(--accent);
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.06);
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.merge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 46vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.merge-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: grab;
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.merge-row:hover {
+  border-color: var(--accent);
+}
+
+.merge-row.dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.merge-order-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--surface-hover, rgba(148, 163, 184, 0.14));
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.merge-file-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.merge-file-name {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.merge-file-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.merge-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.merge-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}

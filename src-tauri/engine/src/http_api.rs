@@ -129,7 +129,7 @@ impl HttpApiService {
                     let body = json!({
                         "ok": true,
                         "app": "MimoScan",
-                        "version": "0.3.0",
+                        "version": "0.4.0",
                         "authRequired": !token_req.is_empty(),
                     })
                     .to_string();
@@ -352,7 +352,7 @@ fn handle_mcp(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> St
             "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "mimoscan-mcp", "version": "0.3.0" },
+                "serverInfo": { "name": "mimoscan-mcp", "version": "0.4.0" },
                 "capabilities": { "tools": {} }
             }
         })
@@ -406,7 +406,7 @@ fn dispatch_method(
             Ok(json!({
                 "started": true,
                 "app": "MimoScan",
-                "version": "0.3.0",
+                "version": "0.4.0",
                 "indexedFiles": indexed_files,
                 "totalBytes": total_bytes,
                 "rootCount": root_count,
@@ -485,7 +485,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MimoScan Web v0.3.0 — Uzaktan Arama & İndirme</title>
+<title>MimoScan Web v0.4.0 — Uzaktan Arama & İndirme</title>
 <style>
   :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #3b82f6; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
@@ -516,7 +516,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">v0.3.0</span></h1>
+      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">v0.4.0</span></h1>
       <div class="sub">Yerel &amp; Uzak Arşiv Arama ve İndirme Arayüzü</div>
     </div>
     <input id="tok" type="password" placeholder="PIN / Token (gerekiyorsa)" style="max-width:210px;flex:0 0 auto" />

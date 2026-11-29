@@ -15,7 +15,7 @@ export function detectDefaultLang(): Lang {
 
 export const TRANSLATIONS = {
   tr: {
-    appTitle: "MimoScan v0.3.0 — Yerel Tam Metin Arama",
+    appTitle: "MimoScan v0.4.0 — Yerel Tam Metin Arama",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Motoru",
     searchPlaceholder:
       'Ara (Ctrl+K)... örn: mesut,, demirci veya name:rehber "ifade"',
@@ -71,6 +71,25 @@ export const TRANSLATIONS = {
     dateMonth: "Son 30 Gün",
     dateYear: "Son 1 Yıl",
     folderAll: "Klasör: Tümü",
+    modeExactFirst: "Tam Üstte + Benzer Altta",
+    modeExactOnly: "Yalnızca Tam Eşleşme",
+    modeBroad: "Geniş (Ön-ek / Kısmi)",
+    prefixMatchPill: "Ön-ek / Benzer",
+    mergeBtn: "Birleştir (MD/PDF)",
+    editMergeBtn: "Listeyi Düzenle / Birleştir (MD & PDF)",
+    mergeModalTitle: "Seçili / Eklenen Dosyaları Düzenle ve Birleştir (Markdown / PDF)",
+    mergeTitleLabel: "Paket Başlığı:",
+    mergeTitlePlaceholder: "Örn: Dava Dosyaları LLM Analiz Paketi",
+    mergeDropHint:
+      "Dosyaları buraya sürükleyip bırakın veya Dosya Ekle ile ekleyin; sırayı sürükleyerek ya da oklarla değiştirin.",
+    mergeAddFilesBtn: "Dosya Ekle",
+    mergeClearBtn: "Listeyi Temizle",
+    mergeSaveMdBtn: "Markdown (.md) Kaydet (LLM Hazır)",
+    mergeSavePdfBtn: "PDF (.pdf) Kaydet",
+    mergeSaveBothBtn: "MD + PDF Kaydet",
+    mergeEmptyMsg:
+      "Henüz dosya yok. Yukarıdaki Dosya Ekle butonunu kullanın veya Explorer'dan dosya sürükleyin.",
+    mergeDoneToast: (n: number) => `${n} belge başarıyla birleştirilip kaydedildi.`,
     sortScore: "Sırala: En İlgili (BM25)",
     sortMtimeDesc: "Son Güncelleme (Yeni → Eski)",
     sortMtimeAsc: "Son Güncelleme (Eski → Yeni)",
@@ -263,7 +282,7 @@ export const TRANSLATIONS = {
     colDetail: "Dosya / Detay",
   },
   en: {
-    appTitle: "MimoScan v0.3.0 — Local Full-Text Search",
+    appTitle: "MimoScan v0.4.0 — Local Full-Text Search",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Engine",
     searchPlaceholder:
       'Search (Ctrl+K)... e.g. mesut,, demirci or name:contacts "phrase"',
@@ -319,6 +338,25 @@ export const TRANSLATIONS = {
     dateMonth: "Last 30 Days",
     dateYear: "Last 1 Year",
     folderAll: "Folder: All",
+    modeExactFirst: "Exact First + Similar Below",
+    modeExactOnly: "Exact Match Only",
+    modeBroad: "Broad (Prefix / Partial)",
+    prefixMatchPill: "Prefix / Similar",
+    mergeBtn: "Merge (MD/PDF)",
+    editMergeBtn: "Edit List / Merge (MD & PDF)",
+    mergeModalTitle: "Edit & Merge Files (Markdown / PDF)",
+    mergeTitleLabel: "Bundle Title:",
+    mergeTitlePlaceholder: "e.g. Case Files LLM Analysis Bundle",
+    mergeDropHint:
+      "Drag & drop files here or click Add Files; drag rows or use arrows to reorder pages.",
+    mergeAddFilesBtn: "Add Files",
+    mergeClearBtn: "Clear List",
+    mergeSaveMdBtn: "Save Markdown (.md) (LLM Ready)",
+    mergeSavePdfBtn: "Save PDF (.pdf)",
+    mergeSaveBothBtn: "Save Both (MD + PDF)",
+    mergeEmptyMsg:
+      "No files added yet. Use Add Files above or drag & drop files from Explorer.",
+    mergeDoneToast: (n: number) => `Successfully merged and saved ${n} document(s).`,
     sortScore: "Sort: Best Match (BM25)",
     sortMtimeDesc: "Modified (Newest → Oldest)",
     sortMtimeAsc: "Modified (Oldest → Newest)",

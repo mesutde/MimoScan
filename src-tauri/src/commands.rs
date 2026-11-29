@@ -1,4 +1,5 @@
 use anytext_engine::db::IndexDb;
+use anytext_engine::extractor::{extract_text_with_reason, ExtractionOutcome};
 use anytext_engine::http_api::HttpApiService;
 use anytext_engine::indexer::{format_export_report, IndexerService};
 use anytext_engine::models::{
@@ -31,6 +32,15 @@ pub struct PdfPagePreview {
     pub data_url: String,
     pub page_index: u32,
     pub page_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeExportResult {
+    pub merged_count: usize,
+    pub skipped_files: Vec<String>,
+    pub md_path: Option<String>,
+    pub pdf_path: Option<String>,
 }
 
 pub fn apply_windows_startup(enabled: bool) -> Result<(), String> {
@@ -403,6 +413,248 @@ pub fn export_hashes_csv(path: String, paths: Vec<String>) -> Result<usize, Stri
     Ok(count)
 }
 
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn is_code_like_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "cs"
+            | "sql" | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" | "sh"
+            | "ps1" | "csv" | "tsv"
+    )
+}
+
+#[tauri::command]
+pub fn merge_files_to_markdown_and_pdf(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    md_path: Option<String>,
+    pdf_path: Option<String>,
+    doc_title: Option<String>,
+) -> Result<MergeExportResult, String> {
+    if paths.is_empty() {
+        return Err("Birleştirilecek dosya seçilmedi.".to_string());
+    }
+    if md_path.is_none() && pdf_path.is_none() {
+        return Err("En az bir çıktı formatı (Markdown veya PDF) seçin.".to_string());
+    }
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let title = doc_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MimoScan Birleştirilmiş Belge Paketi")
+        .to_string();
+
+    struct MergedDoc {
+        idx: usize,
+        name: String,
+        path: String,
+        ext: String,
+        size: u64,
+        encoding: String,
+        text: String,
+    }
+
+    let mut sections: Vec<MergedDoc> = Vec::new();
+    let mut skipped_files: Vec<String> = Vec::new();
+
+    for raw in paths {
+        let p = Path::new(&raw);
+        if !p.is_file() {
+            skipped_files.push(format!("{raw} (Dosya bulunamadı)"));
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| raw.clone());
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+
+        match extract_text_with_reason(
+            p,
+            500 * 1024 * 1024,
+            settings.index_archives,
+            settings.ocr_enabled,
+            &settings.ocr_engine,
+        ) {
+            ExtractionOutcome::Extracted(doc) => {
+                sections.push(MergedDoc {
+                    idx: sections.len() + 1,
+                    name,
+                    path: raw,
+                    ext,
+                    size,
+                    encoding: doc.encoding,
+                    text: doc.text,
+                });
+            }
+            ExtractionOutcome::Skipped(reason) | ExtractionOutcome::Error(reason) => {
+                // Plain fallback for unknown small text files
+                if size <= 10 * 1024 * 1024 {
+                    if let Ok(bytes) = std::fs::read(p) {
+                        if let Ok(txt) = std::str::from_utf8(&bytes) {
+                            if !txt.trim().is_empty() {
+                                sections.push(MergedDoc {
+                                    idx: sections.len() + 1,
+                                    name,
+                                    path: raw,
+                                    ext,
+                                    size,
+                                    encoding: "UTF-8".to_string(),
+                                    text: txt.trim().to_string(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                skipped_files.push(format!("{name} ({reason})"));
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return Err("Seçilen dosyaların hiçbirinden metin okunamadı.".to_string());
+    }
+
+    if let Some(ref mp) = md_path {
+        let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let mut md = format!(
+            "# {title}\n\n- **Oluşturulma:** {now_str}\n- **Toplam Belge:** {}\n\n## İçindekiler\n\n",
+            sections.len()
+        );
+        for s in &sections {
+            md.push_str(&format!("{}. [{}](#doc-{})\n", s.idx, s.name, s.idx));
+        }
+        md.push_str("\n---\n\n");
+        for s in &sections {
+            md.push_str(&format!(
+                "## <a id=\"doc-{}\"></a>{}. {}\n\n- **Yol:** `{}`\n- **Boyut:** {} bayt | **Kodlama:** {}\n\n",
+                s.idx, s.idx, s.name, s.path, s.size, s.encoding
+            ));
+            if is_code_like_ext(&s.ext) {
+                md.push_str(&format!("```{}\n{}\n```\n\n---\n\n", s.ext, s.text));
+            } else {
+                md.push_str(&s.text);
+                md.push_str("\n\n---\n\n");
+            }
+        }
+        std::fs::write(mp, md).map_err(|e| format!("Markdown yazılamadı: {e}"))?;
+    }
+
+    if let Some(ref pp) = pdf_path {
+        let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let mut html = format!(
+            r#"<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>{}</title>
+<style>
+  @page {{ size: A4; margin: 18mm 16mm; }}
+  body {{ font-family: "Segoe UI", Arial, sans-serif; color: #111827; font-size: 11pt; line-height: 1.5; }}
+  h1 {{ font-size: 18pt; color: #1d4ed8; margin-bottom: 4px; }}
+  .meta {{ color: #4b5563; font-size: 9.5pt; margin-bottom: 14px; }}
+  .toc {{ background: #f3f4f6; border-radius: 6px; padding: 10px 14px; margin-bottom: 18px; }}
+  .doc-section {{ page-break-before: always; }}
+  .doc-header {{ border-bottom: 2px solid #2563eb; padding-bottom: 6px; margin-bottom: 10px; }}
+  .doc-header h2 {{ font-size: 13pt; margin: 0 0 3px 0; color: #0f172a; }}
+  .doc-path {{ font-size: 8.5pt; color: #64748b; word-break: break-all; }}
+  pre {{ white-space: pre-wrap; word-break: break-word; font-family: "Consolas", "Segoe UI", monospace; font-size: 9.5pt; background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #e2e8f0; }}
+  .prose {{ white-space: pre-wrap; word-break: break-word; }}
+</style></head><body>
+<h1>{}</h1>
+<div class="meta">Oluşturulma: {} • Toplam Belge: {}</div>
+<div class="toc"><strong>İçindekiler</strong><ol>"#,
+            html_escape(&title),
+            html_escape(&title),
+            now_str,
+            sections.len()
+        );
+        for s in &sections {
+            html.push_str(&format!("<li>{}</li>", html_escape(&s.name)));
+        }
+        html.push_str("</ol></div>");
+        for s in &sections {
+            html.push_str(&format!(
+                "<section class=\"doc-section\"><div class=\"doc-header\"><h2>{}. {}</h2><div class=\"doc-path\">{} • {} bayt • {}</div></div>",
+                s.idx,
+                html_escape(&s.name),
+                html_escape(&s.path),
+                s.size,
+                html_escape(&s.encoding)
+            ));
+            if is_code_like_ext(&s.ext) {
+                html.push_str(&format!("<pre>{}</pre></section>", html_escape(&s.text)));
+            } else {
+                html.push_str(&format!(
+                    "<div class=\"prose\">{}</div></section>",
+                    html_escape(&s.text)
+                ));
+            }
+        }
+        html.push_str("</body></html>");
+
+        let tmp_html = std::env::temp_dir().join(format!(
+            "mimoscan_merge_{}_{}.html",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::write(&tmp_html, html).map_err(|e| format!("Geçici HTML yazılamadı: {e}"))?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let edge = [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ]
+            .into_iter()
+            .find(|c| Path::new(c).exists());
+
+            if let Some(edge_exe) = edge {
+                let html_url = format!(
+                    "file:///{}",
+                    tmp_html.to_string_lossy().replace('\\', "/")
+                );
+                let out = std::process::Command::new(edge_exe)
+                    .args([
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--no-pdf-header-footer",
+                        &format!("--print-to-pdf={pp}"),
+                        &html_url,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| format!("PDF oluşturulamadı: {e}"))?;
+                let _ = std::fs::remove_file(&tmp_html);
+                if !out.status.success() || !Path::new(pp).exists() {
+                    return Err("Edge headless PDF çıktısı oluşturamadı.".to_string());
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp_html);
+                return Err("PDF oluşturmak için sistemde Microsoft Edge bulunamadı.".to_string());
+            }
+        }
+    }
+
+    Ok(MergeExportResult {
+        merged_count: sections.len(),
+        skipped_files,
+        md_path,
+        pdf_path,
+    })
+}
+
 fn unique_dest_path(dest: &Path, src: &Path) -> Option<PathBuf> {
     let fname = src.file_name()?;
     let mut target = dest.join(fname);
@@ -504,7 +756,7 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $sc = $sh.CreateShortcut($lnk); \
              $sc.TargetPath = '{exe_esc}'; \
              $sc.WorkingDirectory = '{dir_esc}'; \
-             $sc.Description = 'MimoScan v0.3.0 Local Full-Text Search'; \
+             $sc.Description = 'MimoScan v0.4.0 Local Full-Text Search'; \
              $sc.Save(); \
              Write-Output $lnk"
         );

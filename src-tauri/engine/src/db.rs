@@ -533,6 +533,12 @@ impl IndexDb {
         &self.db_path
     }
 
+    pub fn checkpoint_wal(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     pub fn get_db_file_size(&self) -> i64 {
         std::fs::metadata(&self.db_path)
             .map(|m| m.len() as i64)
@@ -1246,6 +1252,21 @@ impl IndexDb {
             .unwrap_or_else(|| "default".to_string());
         let request_id = req.request_id.unwrap_or(1);
 
+        let mode = req.search_mode.as_deref().unwrap_or("exact_first");
+        let can_broad_expand = !req.query.contains('*')
+            && !req.query.contains('"')
+            && !req.query.contains("NEAR/")
+            && !req.query.contains('!')
+            && !req.query.contains("---");
+
+        if mode == "broad" && can_broad_expand {
+            if let Ok(prefix_compiled) = compile_comprehensive_prefix_query(&req.query) {
+                let mut broad = self.run_fts_compiled(req, prefix_compiled, started, false)?;
+                broad.fts_query = format!("[Geniş] {}", broad.fts_query);
+                return Ok(broad);
+            }
+        }
+
         let compiled = match compile_anytxt_query(&req.query) {
             Ok(c) => c,
             Err(err) => {
@@ -1263,30 +1284,62 @@ impl IndexDb {
             }
         };
 
-        let first = self.run_fts_compiled(req, compiled.clone(), started)?;
-        if first.total_hits == 0
-            && first.query_error.is_none()
-            && compiled.exclude_fts_match.is_none()
-            && !req.query.contains('*')
-            && !req.query.contains('"')
-            && !req.query.contains("NEAR/")
-            && !req.query.contains('!')
+        let mut exact_resp = self.run_fts_compiled(req, compiled.clone(), started, true)?;
+        if mode == "exact_only"
+            || exact_resp.query_error.is_some()
+            || compiled.exclude_fts_match.is_some()
+            || !can_broad_expand
         {
-            if let Ok(settings) = self.get_settings() {
-                if settings.comprehensive_search {
-                    if let Ok(prefix_compiled) = compile_comprehensive_prefix_query(&req.query) {
-                        if prefix_compiled.fts_match != compiled.fts_match {
-                            let mut expanded = self.run_fts_compiled(req, prefix_compiled, started)?;
-                            if expanded.total_hits > 0 {
-                                expanded.fts_query = format!("[Kapsamlı] {}", expanded.fts_query);
-                                return Ok(expanded);
+            return Ok(exact_resp);
+        }
+
+        // Default "exact_first": exact matches (incl. adjacent order-insensitive Excel/CSV terms) ALWAYS rank first,
+        // while prefix/partial matches (e.g. DEMİRCİOĞLU for demirci*) append cleanly below them!
+        if let Ok(prefix_compiled) = compile_comprehensive_prefix_query(&req.query) {
+            if prefix_compiled.fts_match != compiled.fts_match {
+                let mut broad_req = req.clone();
+                broad_req.offset = 0;
+                broad_req.limit = (req.offset + req.limit).clamp(50, 250);
+                broad_req.record_history = false;
+
+                if let Ok(broad_resp) = self.run_fts_compiled(&broad_req, prefix_compiled, started, false) {
+                    if broad_resp.total_hits > exact_resp.total_hits {
+                        let existing_fids: std::collections::HashSet<String> = exact_resp
+                            .records
+                            .iter()
+                            .map(|r| r.fid.clone())
+                            .collect();
+                        let extra: Vec<SearchResultRecord> = broad_resp
+                            .records
+                            .into_iter()
+                            .filter(|r| !existing_fids.contains(&r.fid))
+                            .map(|mut r| {
+                                r.exact_match = false;
+                                r
+                            })
+                            .collect();
+
+                        let extra_total = broad_resp.total_hits.saturating_sub(exact_resp.total_hits);
+                        for (cat, cnt) in broad_resp.category_counts {
+                            let cur = exact_resp.category_counts.entry(cat).or_insert(0);
+                            if cnt > *cur {
+                                *cur = cnt;
                             }
+                        }
+
+                        if exact_resp.records.len() < req.limit {
+                            let room = req.limit - exact_resp.records.len();
+                            exact_resp.records.extend(extra.into_iter().take(room));
+                        }
+                        exact_resp.total_hits += extra_total;
+                        if extra_total > 0 {
+                            exact_resp.fts_query = format!("{} + [Benzer/Ön-ek]", exact_resp.fts_query);
                         }
                     }
                 }
             }
         }
-        Ok(first)
+        Ok(exact_resp)
     }
 
     fn run_fts_compiled(
@@ -1294,6 +1347,7 @@ impl IndexDb {
         req: &SearchRequest,
         compiled: crate::query::CompiledQuery,
         started: Instant,
+        mark_exact: bool,
     ) -> Result<SearchResponse, String> {
         let session_id = req
             .session_id
@@ -1478,8 +1532,12 @@ impl IndexDb {
                 line_count,
             ) = r.map_err(|e| e.to_string())?;
 
+            let mut adjacent_hit = false;
             let (snipset, selection) = if let Some(blob) = zstd_blob {
                 let txt = decompress_zstd(&blob);
+                if compiled.positive_terms.len() >= 2 {
+                    adjacent_hit = has_adjacent_pair_order_insensitive(&txt, &compiled.positive_terms);
+                }
                 if compiled.positive_terms.is_empty() {
                     let preview: String = txt.chars().take(180).collect::<String>().replace('\n', "  ");
                     (preview, Vec::new())
@@ -1489,7 +1547,11 @@ impl IndexDb {
                     parse_marked_snippet(&norm_snippet)
                 }
             } else {
-                parse_marked_snippet(&norm_snippet)
+                let parsed = parse_marked_snippet(&norm_snippet);
+                if compiled.positive_terms.len() >= 2 {
+                    adjacent_hit = has_adjacent_pair_order_insensitive(&parsed.0, &compiled.positive_terms);
+                }
+                parsed
             };
 
             let name_folded = normalize_turkish_fold(&name);
@@ -1502,7 +1564,12 @@ impl IndexDb {
             } else {
                 0.0
             };
-            let score = (((-raw_bm25).max(0.01) * 10.0 + name_boost) * 100.0).round() / 100.0;
+            let adj_boost = if adjacent_hit { 500.0 } else { 0.0 };
+            let exact_boost = if mark_exact { 100.0 } else { 0.0 };
+            let score =
+                ((((-raw_bm25).max(0.01) * 10.0) + name_boost + adj_boost + exact_boost) * 100.0)
+                    .round()
+                    / 100.0;
 
             records.push(SearchResultRecord {
                 fid: fid.to_string(),
@@ -1517,6 +1584,15 @@ impl IndexDb {
                 ext,
                 category,
                 line_count: line_count.max(0) as usize,
+                exact_match: mark_exact,
+            });
+        }
+
+        if matches!(req.sort_by.as_deref(), None | Some("score_desc") | Some("")) {
+            records.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
 
@@ -1665,6 +1741,7 @@ impl IndexDb {
                 ext,
                 category,
                 line_count: line_count.max(0) as usize,
+                exact_match: true,
             });
         }
 
@@ -1824,6 +1901,7 @@ impl IndexDb {
                 ext,
                 category,
                 line_count: line_count.max(0) as usize,
+                exact_match: true,
             });
         }
 
@@ -2629,6 +2707,47 @@ fn scan_zstd_fragments(zstd_blob: &[u8], terms: &[String], max_hits: usize) -> (
     (hits, total_hits)
 }
 
+fn has_adjacent_pair_order_insensitive(text: &str, terms: &[String]) -> bool {
+    if terms.len() < 2 {
+        return false;
+    }
+    let folded = normalize_turkish_fold(text);
+    for pair in terms.windows(2) {
+        let a = normalize_turkish_fold(pair[0].trim());
+        let b = normalize_turkish_fold(pair[1].trim());
+        if a.is_empty() || b.is_empty() {
+            continue;
+        }
+        if check_adjacent_ordered(&folded, &a, &b) || check_adjacent_ordered(&folded, &b, &a) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_adjacent_ordered(haystack: &str, left: &str, right: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(left) {
+        let after_idx = pos + rel + left.len();
+        let rest = &haystack[after_idx..];
+        let mut sep_bytes = 0usize;
+        let mut sep_chars = 0usize;
+        for ch in rest.chars() {
+            if matches!(ch, ' ' | '\t' | ',' | ';' | ':' | '-' | '\r' | '\n') && sep_chars < 4 {
+                sep_bytes += ch.len_utf8();
+                sep_chars += 1;
+            } else {
+                break;
+            }
+        }
+        if sep_chars > 0 && rest[sep_bytes..].starts_with(right) {
+            return true;
+        }
+        pos = after_idx.max(pos + 1);
+    }
+    false
+}
+
 fn slice_utf16(s: &str, start_u16: usize, end_u16: usize) -> String {
     let mut cur = 0usize;
     let mut out = String::new();
@@ -2736,6 +2855,45 @@ mod tests {
             .unwrap();
         assert_eq!(triple_bang.total_hits, 1);
         assert_eq!(triple_bang.records[0].name, "draft.txt");
+
+        db.upsert_batch(&[FileUpsert {
+            path: "C:\\demo\\asil.txt".into(),
+            name: "asil.txt".into(),
+            dir: "C:\\demo".into(),
+            ext: "txt".into(),
+            category: "text".into(),
+            size: 128,
+            last_modify: 1_700_000_000_000,
+            line_count: 1,
+            encoding: "UTF-8".into(),
+            text: "321 KADİR DEMİRCİOĞLU MESUT ALT GELİR".into(),
+        }])
+        .unwrap();
+
+        let exact_only = db
+            .search(&SearchRequest {
+                query: "mesut demirci".into(),
+                search_mode: Some("exact_only".into()),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(exact_only.total_hits, 1);
+        assert_eq!(exact_only.records[0].name, "Ö B REHBER.xlsx");
+
+        let exact_first = db
+            .search(&SearchRequest {
+                query: "mesut demirci".into(),
+                search_mode: Some("exact_first".into()),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(exact_first.total_hits, 2);
+        assert_eq!(exact_first.records[0].name, "Ö B REHBER.xlsx");
+        assert!(exact_first.records[0].exact_match);
+        assert_eq!(exact_first.records[1].name, "asil.txt");
+        assert!(!exact_first.records[1].exact_match);
 
         let re_res = db
             .search(&SearchRequest {

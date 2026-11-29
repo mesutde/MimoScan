@@ -24,6 +24,12 @@ pub struct SearchResultRecord {
     pub ext: String,
     pub category: String,
     pub line_count: usize,
+    #[serde(default = "default_true_rec")]
+    pub exact_match: bool,
+}
+
+fn default_true_rec() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -48,6 +54,7 @@ pub struct SearchRequest {
     pub use_regex: bool,
     #[serde(default)]
     pub name_only: bool,
+    pub search_mode: Option<String>,
 }
 
 fn default_limit() -> usize {

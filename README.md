@@ -1,12 +1,12 @@
 <img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
 
 
-# MimoScan v0.3.0
+# MimoScan v0.4.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
@@ -36,7 +36,8 @@
   - **e-Posta, eKitap, Zihin Haritası & Kod**: `.eml`, `.epub`, `.mobi`, `.azw3`, `.chm`, `.djvu`, `.xmind`, `.mm`, `.mmap`, `.emmx`, `.eddx`, `.ziw` ve tüm kaynak kod/veri uzantıları.
 - **Akıllı Türkçe Karakter Desteği**: `UTF-8`, `Windows-1254 (ISO-8859-9)`, BOM'suz `UTF-16` ve hatalı kodlanmış Türkçe metinleri (`mojibake`, HTML entity'leri, `.eml` RFC-2047 başlıkları, eski `.doc`/`.xls`) düzgün okuyarak arama dizinine alır.
 - **Çevrimdışı (Offline) OCR Motoru**: Windows Yerel OCR (`Windows.Media.Ocr`) ve Tesseract entegrasyonu ile resimlerden, taranmış PDF'lerden ve Office dosyalarının içindeki görsellerden metin çıkarır. Başka bir bilgisayara taşındığında internetsiz anında çalışır.
-- **Akıllı & Gelişmiş Arama Operatörleri**:
+- **Akıllı & Gelişmiş Arama Operatörleri ve Eşleşme Modları**:
+  - **Tam Önce / Sadece Tam / Ön-ek Arama Modları**: `mesut demirci` aramasında önce tam eşleşenleri (ve Excel/CSV yan yana hücrelerde `mesut demirci` veya `demirci mesut` şeklinde geçenleri) üstte, ön-ek/benzer (`DEMİRCİOĞLU`) kayıtları isteğe bağlı altta ya da tamamen gizleyerek listeler.
   - **Birlikte Arama (`---`)**: `mesut---demirci` — aynı belgede her iki ifade de geçiyorsa listeler (VE / AND).
   - **Hariç Tutma (`!!!`)**: `mesut!!!demirci` — belgede iki ifadeden hiçbiri geçmiyorsa listeler (DEĞİL / NOR).
   - **Çift Virgül (`,,`) Çoklu Sorgu**: `mesut,, demirci,, davetname` ayrı sorguları tek listede toplar; tek virgül (`,`) metnin parçası olarak korunur.
@@ -45,17 +46,20 @@
 - **Zengin Önizleme Ekranı**:
   - **Tam Ekran Resim Görüntüleyici**: Resme **çift tıklayarak** tam ekran açın; tekrar **çift tıklayarak** veya **`ESC`** ile normal görünüme dönün.
   - **Excel / CSV Tablo Görünümü**, **PDF Sayfa Görselleştirme**, **Kod Sözdizimi Renklendirme** ve dosya içi canlı arama (`localSearch`).
-- **Tablo / Kart Görünümü, Favoriler, Ayrı Klasörler/Ayarlar & Toplu İşlemler**:
-  - Sonuçları **Kart** veya **sütun başlıklarına tıklanarak sıralanabilen Tablo** halinde görüntüleme.
-  - Çoklu seçim (`Checkbox`) ile: **Klasöre Kopyala**, **Klasöre Taşı (Aktar)**, **SHA-256 / MD5 CSV Dışa Aktar** ve **Eşleşen Satırları Dışa Aktar**.
+- **Tablo / Kart Görünümü, Kalıcı Çoklu Seçim & Belge Birleştirme (LLM Markdown & PDF)**:
+  - Arama değiştikçe korunan **kalıcı Checkbox seçimi**, **Listeyi Düzenle / Birleştir** penceresi, sürükle-bırak sıra değiştirme.
+  - Seçili veya haricen eklenen belgeleri (`.docx`, `.pdf`, `.udf`, `.xlsx`, `.txt`, vb.) tek tıkla **LLM analizi için birleştirilmiş Markdown (`.md`)** veya **PDF (`.pdf`)** belgesine dönüştürme.
+  - Toplu işlemler: **Klasöre Kopyala**, **Klasöre Taşı (Aktar)**, **SHA-256 / MD5 CSV Dışa Aktar** ve **Eşleşen Satırları Dışa Aktar**.
+- **Anlık Akış (Streaming) Senkronizasyonu**:
+  - İndekslenen dosyalar küçük gruplar hâlinde anında WAL veritabanına işlenir; işlem yarıda kesilse bile tamamlanan dosyalar bir daha baştan taranmaz.
 - **Yerel (LAN) ve Uzak Web Arayüzü + MCP/JSON-RPC Sunucusu**:
   - Yerleşik HTTP sunucusu üzerinden aynı ağdaki (`http://<LAN-IP>:<port>`) veya tünel (`Cloudflare Tunnel` / `Tailscale` / Port Yönlendirme) aracılığıyla uzak cihazlardan tarayıcı ile arama ve dosya indirme (`GET /`, `/api/search`, `/download`, `/rpc`, `/mcp`), isteğe bağlı PIN/Token korumasıyla.
-- **Windows Sistem Tepsisi, Kısayollar & Çift Dil (`TR` / `EN`)**:
-  - Pencere çarpı (`X`) ile kapatıldığında sistem tepsisine yerleşir ve bildirim balonu ile *"Buradayım"* uyarısı verir; global kısayol **`Ctrl + Alt + F`** ile her yerden açılır. Tepsi simgesine sağ tıklayıp **Çıkış** ile tamamen kapatılabilir.
+- **Windows Sistem Tepsisi, Sessiz Tam Ekran Odaklama & Çift Dil (`TR` / `EN`)**:
+  - Uygulama zaten açıkken tekrar başlatılırsa uyarı çıkarmadan mevcut pencereyi tam ekran öne getirir; çarpı (`X`) ile kapatıldığında sistem tepsisine yerleşir.
 
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.3.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.4.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
 
@@ -74,17 +78,16 @@
   - **Office & PDF**: `.pdf` (including scanned PDFs via OCR), `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, `.odp`, `.rtf`, `.wps`, `.et`, `.dps`, `.one`, `.ofd`.
   - **In-Memory Archive Search**: `.zip`, `.7z`, `.tar`, `.gz`, `.tgz`, `.rar` without extracting to disk.
   - **Emails, eBooks, Mind Maps & Source Code**: `.eml`, `.epub`, `.mobi`, `.azw3`, `.chm`, `.djvu`, `.xmind`, `.mm`, `.mmap`, `.emmx`, `.eddx`, `.ziw`, plus 50+ code & data formats.
-- **Smart Search Syntax & Bilingual UI (`EN` / `TR`)**:
-  - **Co-occurrence (`---`)**: `mesut---demirci` matches documents containing BOTH terms.
-  - **Strict Exclusion (`!!!`)**: `mesut!!!demirci` matches documents containing NEITHER term.
-  - **Multi-Query (`,,`)**, `name:` / `path:` prefixes, Name/Path Everything mode, boolean (`&`, `|`, `!`), `"phrases"`, `NEAR/n`, and `Regex`.
+- **Smart Search Syntax, Match Modes & Bilingual UI (`EN` / `TR`)**:
+  - **Exact-First / Exact-Only / Prefix Modes**: Prioritizes exact matches & order-insensitive adjacent spreadsheet/CSV cell pairs (`mesut demirci` / `demirci mesut`) above optional prefix matches.
+  - **Co-occurrence (`---`)**, **Strict Exclusion (`!!!`)**, **Multi-Query (`,,`)**, `name:` / `path:` prefixes, Name/Path Everything mode, boolean (`&`, `|`, `!`), `"phrases"`, `NEAR/n`, and `Regex`.
 - **Rich Document Preview**:
   - **Fullscreen Image Viewer**: Double-click an image to enter fullscreen; double-click again or press `ESC` to exit.
   - **Spreadsheet Table Mode** for `.xlsx` / `.csv` / `.tsv`, **PDF Page Image Rendering**, and code syntax highlighting.
-- **Table & Card Views, Dedicated Settings Screen, Saved Searches & Bulk Actions**:
-  - Clickable column sorting, Saved Searches quick bar, and multi-select bulk actions: **Copy to Folder**, **Move to Folder**, **Export SHA-256 / MD5 Checksums CSV**, and **Export Matching Snippets**.
-- **Built-in Local / LAN / Remote Web UI + MCP & JSON-RPC Server**:
-  - Share a clean browser search & file download UI (`http://127.0.0.1:<port>` or `0.0.0.0` LAN IP) with optional PIN/Token authentication, plus `/rpc` & `/mcp` endpoints.
+- **Persistent Selection, Drag-Order Document Merger (LLM Markdown & PDF) & Bulk Actions**:
+  - Checkbox selections persist across searches; edit the list or drop external files directly into **Merge (MD/PDF)** with drag-and-drop reordering for unified LLM-ready Markdown or PDF output, plus **Copy/Move to Folder**, **SHA-256 / MD5 CSV**, and **Matching Snippets**.
+- **Streaming Incremental Sync & Built-in Local/LAN Web + MCP Server**:
+  - Indexed batches flush immediately to SQLite WAL so interrupted scans resume without re-indexing completed files. Share a browser UI + `/rpc` / `/mcp` endpoints over LAN or tunnels.
 - **Windows Tray Integration**:
   - Clicking `X` minimizes to the Windows System Tray with a notification tip; press **`Ctrl + Alt + F`** anytime to bring it back, or right-click the tray icon to quit completely.
 

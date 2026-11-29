@@ -8,6 +8,7 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  Files,
   FileText,
   FolderCog,
   FolderInput,
@@ -30,6 +31,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import {
+  CombineExportModal,
+  type MergeListItem,
+} from "./components/CombineExportModal";
 import { FoldersModal } from "./components/FoldersModal";
 import { HighlightBySpans } from "./components/HighlightText";
 import { formatBytes, formatDate, PreviewPane } from "./components/PreviewPane";
@@ -47,6 +52,7 @@ import type {
   RawTextResponse,
   SavedSearch,
   SearchHistoryItem,
+  SearchMode,
   SearchResponse,
   SearchResultRecord,
 } from "./types";
@@ -79,6 +85,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [useRegex, setUseRegex] = useState(false);
   const [nameOnly, setNameOnly] = useState(false);
+  const [searchMode, setSearchMode] = useState<SearchMode>("exact_first");
   const [category, setCategory] = useState("all");
   const [extension, setExtension] = useState("");
   const [sizePreset, setSizePreset] = useState("all");
@@ -101,7 +108,13 @@ export function App() {
 
   const [selectedRecord, setSelectedRecord] =
     useState<SearchResultRecord | null>(null);
-  const [selectedFids, setSelectedFids] = useState<Set<string>>(new Set());
+  const [selectedItems, setSelectedItems] = useState<MergeListItem[]>([]);
+  const [combineModalMode, setCombineModalMode] = useState<
+    "closed" | "selection" | "standalone"
+  >("closed");
+  const [standaloneMergeItems, setStandaloneMergeItems] = useState<
+    MergeListItem[]
+  >([]);
   const [rawText, setRawText] = useState<RawTextResponse | null>(null);
   const [fragments, setFragments] = useState<FragmentHit[]>([]);
   const [totalFragments, setTotalFragments] = useState(0);
@@ -244,7 +257,6 @@ export function App() {
         setSearchResp(null);
         setRecords([]);
         setSelectedRecord(null);
-        setSelectedFids(new Set());
         setRawText(null);
         setFragments([]);
         return;
@@ -267,6 +279,7 @@ export function App() {
           recordHistory: opts?.recordHistory ?? false,
           useRegex,
           nameOnly,
+          searchMode,
         });
 
         if (reqId !== requestCounterRef.current) return;
@@ -277,7 +290,6 @@ export function App() {
         );
 
         if (!opts?.append) {
-          setSelectedFids(new Set());
           if (res.records.length > 0) {
             setSelectedRecord(res.records[0]);
           } else {
@@ -297,7 +309,17 @@ export function App() {
         }
       }
     },
-    [category, extension, sizePreset, datePreset, filterDir, sortBy, useRegex, nameOnly]
+    [
+      category,
+      extension,
+      sizePreset,
+      datePreset,
+      filterDir,
+      sortBy,
+      useRegex,
+      nameOnly,
+      searchMode,
+    ]
   );
 
   useEffect(() => {
@@ -467,27 +489,61 @@ export function App() {
     setQuery(s.query);
   };
 
-  const toggleFidSelection = (fid: string) => {
-    setSelectedFids((prev) => {
-      const next = new Set(prev);
-      if (next.has(fid)) next.delete(fid);
-      else next.add(fid);
-      return next;
+  const selectedFidSet = useMemo(
+    () => new Set(selectedItems.map((i) => i.fid).filter(Boolean) as string[]),
+    [selectedItems]
+  );
+
+  const toggleRecordSelection = (rec: SearchResultRecord) => {
+    setSelectedItems((prev) => {
+      if (prev.some((i) => i.fid === rec.fid || i.path === rec.file)) {
+        return prev.filter((i) => i.fid !== rec.fid && i.path !== rec.file);
+      }
+      return [
+        ...prev,
+        {
+          fid: rec.fid,
+          name: rec.name,
+          path: rec.file,
+          dir: rec.dir,
+          ext: rec.ext,
+          size: rec.size,
+        },
+      ];
     });
   };
 
-  const selectedRecordsList = useMemo(
-    () => records.filter((r) => selectedFids.has(r.fid)),
-    [records, selectedFids]
-  );
+  const toggleAllVisibleSelection = () => {
+    if (allSelected) {
+      const visibleFids = new Set(records.map((r) => r.fid));
+      setSelectedItems((prev) =>
+        prev.filter((i) => !i.fid || !visibleFids.has(i.fid))
+      );
+    } else {
+      setSelectedItems((prev) => {
+        const existingPaths = new Set(prev.map((i) => i.path));
+        const additions: MergeListItem[] = records
+          .filter((r) => !existingPaths.has(r.file))
+          .map((r) => ({
+            fid: r.fid,
+            name: r.name,
+            path: r.file,
+            dir: r.dir,
+            ext: r.ext,
+            size: r.size,
+          }));
+        return [...prev, ...additions];
+      });
+    }
+  };
 
   const handleBulkCopy = async () => {
-    if (selectedRecordsList.length === 0) return;
+    if (selectedItems.length === 0) return;
     const dest = await api.pickFolder(t.bulkCopyBtn);
     if (!dest) return;
     try {
       const count = await api.copyFilesToDir(
-        selectedRecordsList.map((r) => r.file),
+        selectedItems.map((r) => r.path),
         dest
       );
       showToast(t.bulkCopiedToast(count));
@@ -497,18 +553,18 @@ export function App() {
   };
 
   const handleBulkMove = async () => {
-    if (selectedRecordsList.length === 0) return;
+    if (selectedItems.length === 0) return;
     const dest = await api.pickFolder(t.bulkMoveBtn);
     if (!dest) return;
-    if (!window.confirm(t.bulkMoveConfirm(selectedRecordsList.length, dest))) {
+    if (!window.confirm(t.bulkMoveConfirm(selectedItems.length, dest))) {
       return;
     }
     try {
       const count = await api.moveFilesToDir(
-        selectedRecordsList.map((r) => r.file),
+        selectedItems.map((r) => r.path),
         dest
       );
-      setSelectedFids(new Set());
+      setSelectedItems([]);
       showToast(t.bulkMovedToast(count));
       await refreshMetadata();
       await executeSearch(query, { offset: 0, append: false });
@@ -518,13 +574,13 @@ export function App() {
   };
 
   const handleBulkExportHashes = async () => {
-    if (selectedRecordsList.length === 0) return;
+    if (selectedItems.length === 0) return;
     const outPath = await api.pickExportPath("mimoscan-hashes.csv", "csv");
     if (!outPath) return;
     try {
       const count = await api.exportHashesCsv(
         outPath,
-        selectedRecordsList.map((r) => r.file)
+        selectedItems.map((r) => r.path)
       );
       showToast(t.bulkHashExportedToast(count));
     } catch (err) {
@@ -533,7 +589,8 @@ export function App() {
   };
 
   const handleBulkExportSnippets = async () => {
-    if (selectedRecordsList.length === 0) return;
+    const fids = selectedItems.filter((r) => r.fid).map((r) => r.fid as string);
+    if (fids.length === 0) return;
     const outPath = await api.pickExportPath(
       "mimoscan-matching-snippets.txt",
       "txt"
@@ -542,7 +599,7 @@ export function App() {
     try {
       const count = await api.exportMatchingSnippets(
         outPath,
-        selectedRecordsList.map((r) => r.fid),
+        fids,
         query,
         useRegex
       );
@@ -604,8 +661,8 @@ export function App() {
   const hasMore =
     searchResp !== null && records.length < searchResp.totalHits;
   const allSelected =
-    records.length > 0 && records.every((r) => selectedFids.has(r.fid));
-  const versionStr = status?.version || "0.3.0";
+    records.length > 0 && records.every((r) => selectedFidSet.has(r.fid));
+  const versionStr = status?.version || "0.4.0";
 
   return (
     <div className="app-shell">
@@ -817,8 +874,13 @@ export function App() {
         </div>
 
         <div className="top-actions">
-          <button className="btn btn-primary" onClick={handleAddFolder}>
-            <FolderPlus size={15} /> {t.addFolder}
+          <button
+            className="btn btn-primary btn-icon-only"
+            onClick={handleAddFolder}
+            title={t.addFolder}
+            aria-label={t.addFolder}
+          >
+            <FolderPlus size={16} />
           </button>
           <button
             className="btn"
@@ -831,13 +893,6 @@ export function App() {
               className={progress.running ? "spin" : ""}
             />{" "}
             {t.sync}
-          </button>
-          <button
-            className="btn"
-            onClick={() => setStatsModalOpen(true)}
-            title={t.stats}
-          >
-            <BarChart3 size={15} /> {t.stats}
           </button>
           <button
             className={`btn ${settings?.ocrEnabled ? "btn-ocr-on" : ""}`}
@@ -853,11 +908,12 @@ export function App() {
             <FolderCog size={15} /> {t.folders} ({roots.length})
           </button>
           <button
-            className="btn"
+            className="btn btn-icon-only"
             onClick={() => setSettingsModalOpen(true)}
             title={t.settingsModalTitle}
+            aria-label={t.settingsModalTitle}
           >
-            <Settings size={15} /> {t.settingsBtn}
+            <Settings size={16} />
           </button>
           <button
             className="btn btn-sm"
@@ -880,29 +936,38 @@ export function App() {
 
       {/* Filter Bar */}
       <div className="filter-bar">
-        <div className="category-pills">
-          {[
-            { id: "all", label: t.catAll },
-            { id: "office_pdf", label: t.catOfficePdf },
-            { id: "text", label: t.catText },
-            { id: "data", label: t.catData },
-            { id: "code", label: t.catCode },
-            { id: "ebook_mindmap", label: t.catEbook },
-            { id: "archive", label: t.catArchive },
-            { id: "image", label: t.catImage },
-          ].map((c) => {
-            const cnt = countForPill(c.id);
-            return (
-              <button
-                key={c.id}
-                className={`pill ${category === c.id ? "active" : ""}`}
-                onClick={() => setCategory(c.id)}
-              >
-                {c.label}
-                {cnt !== null ? ` (${cnt.toLocaleString(localeStr)})` : ""}
-              </button>
-            );
-          })}
+        <div className="category-row">
+          <div className="category-pills">
+            {[
+              { id: "all", label: t.catAll },
+              { id: "office_pdf", label: t.catOfficePdf },
+              { id: "text", label: t.catText },
+              { id: "data", label: t.catData },
+              { id: "code", label: t.catCode },
+              { id: "ebook_mindmap", label: t.catEbook },
+              { id: "archive", label: t.catArchive },
+              { id: "image", label: t.catImage },
+            ].map((c) => {
+              const cnt = countForPill(c.id);
+              return (
+                <button
+                  key={c.id}
+                  className={`pill ${category === c.id ? "active" : ""}`}
+                  onClick={() => setCategory(c.id)}
+                >
+                  {c.label}
+                  {cnt !== null ? ` (${cnt.toLocaleString(localeStr)})` : ""}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            className="btn btn-sm stats-inline-btn"
+            onClick={() => setStatsModalOpen(true)}
+            title={t.stats}
+          >
+            <BarChart3 size={14} /> {t.stats}
+          </button>
         </div>
 
         <div className="filter-controls">
@@ -948,6 +1013,17 @@ export function App() {
             ))}
           </select>
 
+          <select
+            className="search-mode-select"
+            value={searchMode}
+            onChange={(e) => setSearchMode(e.target.value as SearchMode)}
+            title={t.modeExactFirst}
+          >
+            <option value="exact_first">{t.modeExactFirst}</option>
+            <option value="exact_only">{t.modeExactOnly}</option>
+            <option value="broad">{t.modeBroad}</option>
+          </select>
+
           <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
             <option value="score_desc">{t.sortScore}</option>
             <option value="mtime_desc">{t.sortMtimeDesc}</option>
@@ -989,6 +1065,13 @@ export function App() {
               onClick={() => handleExport("csv")}
             >
               CSV
+            </button>
+            <button
+              className="btn btn-sm"
+              onClick={() => setCombineModalMode("standalone")}
+              title={t.mergeModalTitle}
+            >
+              <Files size={13} /> {t.mergeBtn}
             </button>
           </div>
         </div>
@@ -1052,13 +1135,7 @@ export function App() {
                 {records.length > 0 && (
                   <button
                     className="link-btn"
-                    onClick={() => {
-                      if (allSelected) {
-                        setSelectedFids(new Set());
-                      } else {
-                        setSelectedFids(new Set(records.map((r) => r.fid)));
-                      }
-                    }}
+                    onClick={toggleAllVisibleSelection}
                   >
                     {allSelected ? t.clearSelection : t.selectAllPage}
                   </button>
@@ -1070,10 +1147,10 @@ export function App() {
             </div>
           )}
 
-          {selectedFids.size > 0 && (
+          {selectedItems.length > 0 && (
             <div className="bulk-action-bar">
               <span className="bulk-count">
-                {t.selectedCount(selectedFids.size)}
+                {t.selectedCount(selectedItems.length)}
               </span>
               <div className="bulk-buttons">
                 <button className="btn btn-sm" onClick={handleBulkCopy}>
@@ -1089,8 +1166,14 @@ export function App() {
                   <FileText size={13} /> {t.bulkSnippetsBtn}
                 </button>
                 <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => setCombineModalMode("selection")}
+                >
+                  <Files size={13} /> {t.editMergeBtn}
+                </button>
+                <button
                   className="btn btn-sm"
-                  onClick={() => setSelectedFids(new Set())}
+                  onClick={() => setSelectedItems([])}
                 >
                   <X size={13} /> {t.clearSelection}
                 </button>
@@ -1156,10 +1239,7 @@ export function App() {
                       <input
                         type="checkbox"
                         checked={allSelected}
-                        onChange={() => {
-                          if (allSelected) setSelectedFids(new Set());
-                          else setSelectedFids(new Set(records.map((r) => r.fid)));
-                        }}
+                        onChange={toggleAllVisibleSelection}
                       />
                     </th>
                     <th
@@ -1209,7 +1289,7 @@ export function App() {
                 <tbody>
                   {records.map((rec) => {
                     const isSelected = selectedRecord?.fid === rec.fid;
-                    const checked = selectedFids.has(rec.fid);
+                    const checked = selectedFidSet.has(rec.fid);
                     return (
                       <tr
                         key={rec.fid}
@@ -1226,12 +1306,17 @@ export function App() {
                           <input
                             type="checkbox"
                             checked={checked}
-                            onChange={() => toggleFidSelection(rec.fid)}
+                            onChange={() => toggleRecordSelection(rec)}
                           />
                         </td>
                         <td className="td-name" title={rec.name}>
                           <span className={`cat-dot cat-${rec.category}`} />
                           <span>{rec.name}</span>
+                          {rec.exactMatch === false && (
+                            <span className="prefix-match-badge">
+                              {t.prefixMatchPill}
+                            </span>
+                          )}
                         </td>
                         <td className="td-ext">.{rec.ext}</td>
                         <td className="td-dir" title={rec.dir}>
@@ -1274,7 +1359,7 @@ export function App() {
             <div className="results-list">
               {records.map((rec) => {
                 const isSelected = selectedRecord?.fid === rec.fid;
-                const checked = selectedFids.has(rec.fid);
+                const checked = selectedFidSet.has(rec.fid);
                 return (
                   <div
                     key={rec.fid}
@@ -1291,11 +1376,16 @@ export function App() {
                           className="result-check"
                           checked={checked}
                           onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleFidSelection(rec.fid)}
+                          onChange={() => toggleRecordSelection(rec)}
                         />
                         <span className={`cat-dot cat-${rec.category}`} />
                         <span className="result-name">{rec.name}</span>
                         <span className="ext-mini">.{rec.ext}</span>
+                        {rec.exactMatch === false && (
+                          <span className="prefix-match-badge">
+                            {t.prefixMatchPill}
+                          </span>
+                        )}
                       </div>
                       <div className="result-metrics">
                         <span className="score-pill">
@@ -1518,6 +1608,23 @@ export function App() {
           setLogs([]);
         }}
         onCancelSync={() => api.cancelSync()}
+      />
+
+      <CombineExportModal
+        open={combineModalMode !== "closed"}
+        onClose={() => setCombineModalMode("closed")}
+        items={
+          combineModalMode === "selection" ? selectedItems : standaloneMergeItems
+        }
+        onChangeItems={(next) => {
+          if (combineModalMode === "selection") {
+            setSelectedItems(next);
+          } else {
+            setStandaloneMergeItems(next);
+          }
+        }}
+        t={t}
+        onDoneToast={showToast}
       />
     </div>
   );

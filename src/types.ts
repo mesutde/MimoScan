@@ -17,7 +17,10 @@ export interface SearchResultRecord {
   ext: string;
   category: string;
   lineCount: number;
+  exactMatch?: boolean;
 }
+
+export type SearchMode = "exact_first" | "exact_only" | "broad";
 
 export interface SearchRequest {
   query: string;
@@ -34,6 +37,14 @@ export interface SearchRequest {
   recordHistory?: boolean;
   useRegex?: boolean;
   nameOnly?: boolean;
+  searchMode?: SearchMode;
+}
+
+export interface MergeExportResult {
+  mergedCount: number;
+  skippedFiles: string[];
+  mdPath?: string | null;
+  pdfPath?: string | null;
 }
 
 export interface SearchResponse {

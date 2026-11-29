@@ -61,7 +61,7 @@ fn bring_existing_window_to_front(target_pids: &[u32]) -> bool {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, EnumWindows, GetWindow, GetWindowThreadProcessId,
-        SetForegroundWindow, ShowWindow, ASFW_ANY, GW_OWNER, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow, ASFW_ANY, GW_OWNER, SW_SHOWMAXIMIZED,
     };
 
     unsafe {
@@ -79,7 +79,7 @@ fn bring_existing_window_to_front(target_pids: &[u32]) -> bool {
             if let Some((_pid_str, port_str)) = raw.trim().split_once(':') {
                 if let Ok(port) = port_str.parse::<u16>() {
                     if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-                        let _ = stream.write_all(b"SHOW\n");
+                        let _ = stream.write_all(b"SHOW_MAX\n");
                         let _ = stream.flush();
                     }
                 }
@@ -103,8 +103,7 @@ fn bring_existing_window_to_front(target_pids: &[u32]) -> bool {
                 let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf);
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
                 if title.contains("MimoScan") || title.contains("Anytext") {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
                     let _ = SetForegroundWindow(hwnd);
                     ctx.found = true;
                     return BOOL(0);
@@ -168,78 +167,13 @@ fn find_other_mimoscan_pids() -> Vec<u32> {
 }
 
 #[cfg(windows)]
-fn terminate_pids(pids: &[u32]) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE,
-    };
-
-    for &pid in pids {
-        unsafe {
-            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
-                let _ = TerminateProcess(handle, 0);
-                let _ = WaitForSingleObject(handle, 3000);
-                let _ = CloseHandle(handle);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn handle_existing_instance_prompt(start_minimized: bool) -> bool {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDCANCEL, IDNO, IDYES, MB_ICONWARNING, MB_YESNOCANCEL,
-    };
-
+fn handle_existing_instance_prompt(_start_minimized: bool) -> bool {
     let other_pids = find_other_mimoscan_pids();
     if other_pids.is_empty() {
         return true;
     }
-    if start_minimized {
-        return false;
-    }
-
-    let title: Vec<u16> = OsStr::new("MimoScan Zaten Çalışıyor")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let body: Vec<u16> = OsStr::new(
-        "MimoScan zaten çalışıyor.\n\n\
-         • EVET: Eski uygulamayı kapatıp yeni pencereyi aç\n\
-         • HAYIR: Mevcut pencereyi göster / öne getir\n\
-         • İPTAL: Çık",
-    )
-    .encode_wide()
-    .chain(std::iter::once(0))
-    .collect();
-
-    let choice = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(body.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNOCANCEL | MB_ICONWARNING,
-        )
-    };
-
-    if choice == IDYES {
-        append_log("Kullanıcı eski MimoScan sürecini kapatıp yenisini açmayı seçti.");
-        terminate_pids(&other_pids);
-        remove_instance_lock();
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        true
-    } else if choice == IDNO {
-        let _ = bring_existing_window_to_front(&other_pids);
-        false
-    } else if choice == IDCANCEL {
-        false
-    } else {
-        false
-    }
+    let _ = bring_existing_window_to_front(&other_pids);
+    false
 }
 
 #[cfg(windows)]
@@ -323,7 +257,14 @@ fn start_instance_ipc_listener(handle: tauri::AppHandle) {
             let mut buf = [0u8; 32];
             if let Ok(n) = s.read(&mut buf) {
                 let msg = String::from_utf8_lossy(&buf[..n]);
-                if msg.contains("SHOW") {
+                if msg.contains("SHOW_MAX") {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.maximize();
+                        let _ = win.set_focus();
+                    }
+                } else if msg.contains("SHOW") {
                     if let Some(win) = handle.get_webview_window("main") {
                         let _ = win.show();
                         let _ = win.unminimize();
@@ -430,7 +371,7 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), Strin
 
     let mut builder = TrayIconBuilder::with_id("mimoscan-tray")
         .menu(&menu)
-        .tooltip("MimoScan v0.3.0 — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)")
+        .tooltip("MimoScan v0.4.0 — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -468,6 +409,9 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), Strin
                 let _ = commands::open_folder_native(data_dir_str.clone());
             }
             "quit" => {
+                let state = app.state::<AppState>();
+                state.indexer.cancel_sync();
+                state.db.checkpoint_wal();
                 remove_instance_lock();
                 app.exit(0);
             }
@@ -495,7 +439,7 @@ pub fn run() {
     }));
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    append_log("MimoScan v0.3.0 başlatılıyor...");
+    append_log("MimoScan v0.4.0 başlatılıyor...");
 
     #[cfg(windows)]
     if !handle_existing_instance_prompt(start_minimized) {
@@ -632,6 +576,7 @@ pub fn run() {
             commands::export_results,
             commands::export_matching_snippets,
             commands::export_hashes_csv,
+            commands::merge_files_to_markdown_and_pdf,
             commands::copy_files_to_dir,
             commands::move_files_to_dir,
             commands::create_desktop_shortcut,

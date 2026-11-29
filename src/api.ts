@@ -7,6 +7,7 @@ import type {
   IndexLogEntry,
   IndexRoot,
   IndexStatsReport,
+  MergeExportResult,
   PdfPagePreview,
   RawTextResponse,
   SavedSearch,
@@ -133,6 +134,19 @@ export const api = {
   exportHashesCsv: (path: string, paths: string[]) =>
     invoke<number>("export_hashes_csv", { path, paths }),
 
+  mergeFilesToMarkdownAndPdf: (params: {
+    paths: string[];
+    mdPath?: string | null;
+    pdfPath?: string | null;
+    docTitle?: string;
+  }) =>
+    invoke<MergeExportResult>("merge_files_to_markdown_and_pdf", {
+      paths: params.paths,
+      mdPath: params.mdPath ?? null,
+      pdfPath: params.pdfPath ?? null,
+      docTitle: params.docTitle ?? null,
+    }),
+
   copyFilesToDir: (paths: string[], destDir: string) =>
     invoke<number>("copy_files_to_dir", { paths, destDir }),
 
@@ -153,7 +167,21 @@ export const api = {
     return typeof selected === "string" ? selected : null;
   },
 
-  pickExportPath: async (defaultName: string, format: "txt" | "csv" | "json") => {
+  pickFiles: async (title = "Dosyaları Seçin") => {
+    const selected = await open({
+      directory: false,
+      multiple: true,
+      title,
+    });
+    if (Array.isArray(selected)) return selected;
+    if (typeof selected === "string") return [selected];
+    return [];
+  },
+
+  pickExportPath: async (
+    defaultName: string,
+    format: "txt" | "csv" | "json" | "md" | "pdf"
+  ) => {
     const path = await save({
       defaultPath: defaultName,
       filters: [{ name: format.toUpperCase(), extensions: [format] }],
