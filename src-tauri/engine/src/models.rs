@@ -218,6 +218,8 @@ pub struct EngineStatus {
     pub http_lan_url: String,
     #[serde(default)]
     pub detected_lan_ip: String,
+    #[serde(default)]
+    pub detected_lan_ips: Vec<String>,
     pub available_ocr_engines: Vec<OcrEngineInfo>,
     pub progress: IndexProgressEvent,
 }

@@ -163,6 +163,7 @@ export interface EngineStatus {
   httpApiUrl: string;
   httpLanUrl: string;
   detectedLanIp?: string;
+  detectedLanIps?: string[];
   availableOcrEngines: OcrEngineInfo[];
   progress: IndexProgressEvent;
 }

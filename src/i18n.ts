@@ -15,7 +15,7 @@ export function detectDefaultLang(): Lang {
 
 export const TRANSLATIONS = {
   tr: {
-    appTitle: "MimoScan v0.5.0 — Yerel Tam Metin Arama",
+    appTitle: "MimoScan v0.6.0 — Yerel Tam Metin Arama",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Motoru",
     searchPlaceholder:
       'Ara (Ctrl+K)... örn: mesut,, demirci veya name:rehber "ifade"',
@@ -214,15 +214,17 @@ export const TRANSLATIONS = {
     scheduleTimeLabel: "Günlük saat:",
     httpSectionTitle: "Yerel & Uzak Web Sunucusu (Tarayıcıdan Arama & Dosya İndirme + MCP/RPC)",
     httpSettingLabel:
-      "Web arama arayüzünü ve HTTP JSON-RPC + MCP sunucusunu başlat",
+      "Web arama sunucusunu başlat (Bu Bilgisayar — 127.0.0.1)",
     httpBindAllLabel:
-      "Yerel ağ (LAN) ve uzak erişime aç (0.0.0.0 — aynı Wi-Fi/ağdan veya tünel ile URL paylaşımı)",
+      "Yerel Ağ (Wi-Fi / LAN) ve Uzak Erişime Aç (0.0.0.0 — diğer cihazlardan veya tünel ile erişim)",
     httpTokenLabel: "Erişim PIN / Token (isteğe bağlı):",
     httpPortLabel: "Port:",
-    webLocalUrlLabel: "Yerel URL:",
-    webLanUrlLabel: "Ağ (LAN) URL:",
+    webLocalUrlLabel: "Bu Bilgisayar (127.0.0.1):",
+    webLanUrlLabel: "Ağ / Uzak IP (LAN):",
+    webApplyNowBtn: "Şimdi Başlat / Güncelle",
+    webFirewallBtn: "Güvenlik Duvarında Portu Aç",
     webRemoteTip:
-      "Yerel ağda paylaşmak için yukarıdaki Ağ (LAN) URL'ini kullanın. İnternet üzerinden uzak sunucu erişimi için Port Yönlendirme, Tailscale veya Cloudflare Tunnel'ı bu URL'e bağlayıp yukarıdan bir PIN/Token belirleyin.",
+      "Aynı Wi-Fi/ağdaki telefon veya PC'den açmak için 'Ağ / Uzak IP' adresini kullanın (açılmıyorsa yukarıdaki Güvenlik Duvarı butonuna basın). İnternet üzerinden erişim için Modem Port Yönlendirme, Tailscale veya Cloudflare Tunnel'ı bu porta bağlayın ve PIN belirleyin.",
     copyUrlBtn: "URL Kopyala",
     openWebBtn: "Tarayıcıda Aç",
     windowsSectionTitle: "Windows Sistem Entegrasyonu",
@@ -305,7 +307,7 @@ export const TRANSLATIONS = {
     colDetail: "Dosya / Detay",
   },
   en: {
-    appTitle: "MimoScan v0.5.0 — Local Full-Text Search",
+    appTitle: "MimoScan v0.6.0 — Local Full-Text Search",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Engine",
     searchPlaceholder:
       'Search (Ctrl+K)... e.g. mesut,, demirci or name:contacts "phrase"',
@@ -503,15 +505,17 @@ export const TRANSLATIONS = {
     scheduleTimeLabel: "Daily time:",
     httpSectionTitle: "Local & Remote Web Server (Browser Search & Download + MCP/RPC)",
     httpSettingLabel:
-      "Enable Web UI & HTTP JSON-RPC + MCP server",
+      "Enable Web Search Server (This PC — 127.0.0.1)",
     httpBindAllLabel:
-      "Allow LAN & remote access (bind 0.0.0.0 — share Web UI across network or tunnel)",
+      "Allow Local Network (Wi-Fi / LAN) & Remote Access (0.0.0.0 — share across devices or tunnel)",
     httpTokenLabel: "Access PIN / Token (optional):",
     httpPortLabel: "Port:",
-    webLocalUrlLabel: "Local URL:",
-    webLanUrlLabel: "LAN URL:",
+    webLocalUrlLabel: "This PC (Localhost):",
+    webLanUrlLabel: "LAN / Remote IP:",
+    webApplyNowBtn: "Apply & Start Now",
+    webFirewallBtn: "Allow Port in Windows Firewall",
     webRemoteTip:
-      "Use the LAN URL on your local Wi-Fi/network. For remote internet access, set a PIN/Token above and point Tailscale, Cloudflare Tunnel, or Router Port Forwarding to this port.",
+      "Use the LAN / Remote IP on phones or other PCs on your Wi-Fi/network (click the Firewall button if blocked). For internet access, set a PIN above and point Tailscale, Cloudflare Tunnel, or Router Port Forwarding to this port.",
     copyUrlBtn: "Copy URL",
     openWebBtn: "Open in Browser",
     windowsSectionTitle: "Windows Integration",

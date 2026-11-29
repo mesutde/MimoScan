@@ -3,7 +3,7 @@ members = [".", "engine"]
 
 [package]
 name = "mimoscan"
-version = "0.5.0"
+version = "0.6.0"
 description = "MimoScan — Windows desktop full-text search & document archive engine built with Rust, Tauri v2, React, and SQLite FTS5"
 authors = ["MimoScan"]
 edition = "2021"

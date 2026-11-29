@@ -111,6 +111,9 @@ export const api = {
       limit,
     }),
 
+  openFirewallPort: (port: number) =>
+    invoke<string>("open_firewall_port", { port }),
+
   exportResults: (
     path: string,
     query: string,

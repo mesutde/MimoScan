@@ -9,9 +9,11 @@ import {
   Globe,
   Monitor,
   Settings,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import type { TDict } from "../i18n";
 import type { AppSettings, OcrEngineInfo } from "../types";
 
@@ -23,9 +25,10 @@ interface SettingsModalProps {
   httpApiUrl: string;
   httpLanUrl: string;
   detectedLanIp?: string;
+  detectedLanIps?: string[];
   availableOcrEngines: OcrEngineInfo[];
   t: TDict;
-  onSaveSettings: (settings: AppSettings) => Promise<void> | void;
+  onSaveSettings: (settings: AppSettings, closeModal?: boolean) => Promise<void> | void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -36,6 +39,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   httpApiUrl,
   httpLanUrl,
   detectedLanIp = "",
+  detectedLanIps = [],
   availableOcrEngines,
   t,
   onSaveSettings,
@@ -50,6 +54,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [fwMsg, setFwMsg] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
 
   React.useEffect(() => {
@@ -58,16 +63,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setExcludedDirsText(settings.excludedDirs.join(", "));
       setExcludedExtsText(settings.excludedExts.join(", "));
       setSaveError(null);
+      setFwMsg(null);
     }
     wasOpenRef.current = open;
   }, [settings, open]);
 
   if (!open) return null;
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setSaveError(null);
+  const buildCleanedSettings = (override?: Partial<AppSettings>): AppSettings => {
     const dirs = excludedDirsText
       .split(",")
       .map((s) => s.trim())
@@ -76,17 +79,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .split(",")
       .map((s) => s.trim().replace(/^\./, ""))
       .filter(Boolean);
+    return {
+      ...draftSettings,
+      ...override,
+      excludedDirs: dirs,
+      excludedExts: exts,
+    };
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setSaveError(null);
     try {
-      await onSaveSettings({
-        ...draftSettings,
-        excludedDirs: dirs,
-        excludedExts: exts,
-      });
+      await onSaveSettings(buildCleanedSettings(), true);
       onClose();
     } catch (err) {
       setSaveError(String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleApplyHttpNow = async () => {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveSettings(buildCleanedSettings(), false);
+    } catch (err) {
+      setSaveError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleOpenFirewall = async () => {
+    setSaveError(null);
+    setFwMsg(null);
+    try {
+      const msg = await api.openFirewallPort(portNum);
+      setFwMsg(msg);
+    } catch (err) {
+      setSaveError(String(err));
     }
   };
 
@@ -102,16 +136,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const portNum = draftSettings.httpApiPort || 19780;
   const activeLocalUrl = `http://127.0.0.1:${portNum}`;
-  const previewLanUrl = draftSettings.httpBindAll
-    ? detectedLanIp
-      ? `http://${detectedLanIp}:${portNum}`
-      : httpLanUrl
-    : "";
+  const candidateIps =
+    detectedLanIps.length > 0
+      ? detectedLanIps
+      : detectedLanIp
+      ? [detectedLanIp]
+      : [];
+  const lanUrls = candidateIps.map((ip) => `http://${ip}:${portNum}`);
+  if (lanUrls.length === 0 && httpLanUrl) {
+    lanUrls.push(httpLanUrl);
+  }
   const isLiveNow =
     httpApiRunning &&
     settings.httpApiEnabled &&
     draftSettings.httpApiEnabled &&
-    portNum === settings.httpApiPort;
+    portNum === settings.httpApiPort &&
+    draftSettings.httpBindAll === settings.httpBindAll;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -305,58 +345,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {t.httpSettingLabel}
               </label>
             </div>
-            <div className="form-check">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={draftSettings.httpBindAll}
-                  onChange={(e) =>
-                    setDraftSettings({
-                      ...draftSettings,
-                      httpBindAll: e.target.checked,
-                    })
-                  }
-                />
-                {t.httpBindAllLabel}
-              </label>
-            </div>
-            <div className="inline-controls-row">
-              <label className="inline-label">
-                {t.httpPortLabel}
-                <input
-                  type="number"
-                  min={1024}
-                  max={65535}
-                  value={draftSettings.httpApiPort}
-                  onChange={(e) =>
-                    setDraftSettings({
-                      ...draftSettings,
-                      httpApiPort: Math.min(
-                        65535,
-                        Math.max(1024, Number(e.target.value) || 19780)
-                      ),
-                    })
-                  }
-                />
-              </label>
-              <label className="inline-label">
-                {t.httpTokenLabel}
-                <input
-                  type="text"
-                  placeholder="örn: 2026"
-                  value={draftSettings.httpAccessToken}
-                  onChange={(e) =>
-                    setDraftSettings({
-                      ...draftSettings,
-                      httpAccessToken: e.target.value,
-                    })
-                  }
-                />
-              </label>
-            </div>
-
             {draftSettings.httpApiEnabled && (
               <div className="web-urls-box web-urls-box-active">
+                <div className="inline-controls-row">
+                  <label className="inline-label">
+                    {t.httpPortLabel}
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={draftSettings.httpApiPort}
+                      onChange={(e) =>
+                        setDraftSettings({
+                          ...draftSettings,
+                          httpApiPort: Math.min(
+                            65535,
+                            Math.max(1024, Number(e.target.value) || 19780)
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="inline-label">
+                    {t.httpTokenLabel}
+                    <input
+                      type="text"
+                      placeholder="örn: 2026"
+                      value={draftSettings.httpAccessToken}
+                      onChange={(e) =>
+                        setDraftSettings({
+                          ...draftSettings,
+                          httpAccessToken: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={saving}
+                    onClick={handleApplyHttpNow}
+                  >
+                    {t.webApplyNowBtn}
+                  </button>
+                </div>
+
                 <div className="inline-controls-row">
                   <span
                     className={`status-pill ${
@@ -366,6 +399,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {isLiveNow ? t.webStatusActive : t.webStatusPending}
                   </span>
                 </div>
+
                 <div className="inline-controls-row">
                   <span className="muted-text">{t.webLocalUrlLabel}</span>
                   <code>{httpApiRunning && isLiveNow && httpApiUrl ? httpApiUrl : activeLocalUrl}</code>
@@ -394,21 +428,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   )}
                 </div>
+
+                <div className="form-check" style={{ marginTop: 4 }}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={draftSettings.httpBindAll}
+                      onChange={(e) =>
+                        setDraftSettings({
+                          ...draftSettings,
+                          httpBindAll: e.target.checked,
+                        })
+                      }
+                    />
+                    {t.httpBindAllLabel}
+                  </label>
+                </div>
+
                 {draftSettings.httpBindAll ? (
-                  previewLanUrl && (
+                  <>
+                    {lanUrls.map((lurl, idx) => (
+                      <div key={lurl} className="inline-controls-row">
+                        <span className="muted-text">{t.webLanUrlLabel}</span>
+                        <code>{lurl}</code>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => copyText(`lan-${idx}`, lurl)}
+                        >
+                          <Copy size={12} />{" "}
+                          {copiedKey === `lan-${idx}` ? t.copiedBtn : t.copyUrlBtn}
+                        </button>
+                        {isLiveNow && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => openUrl(lurl).catch(() => {})}
+                          >
+                            <ExternalLink size={12} /> {t.openWebBtn}
+                          </button>
+                        )}
+                      </div>
+                    ))}
                     <div className="inline-controls-row">
-                      <span className="muted-text">{t.webLanUrlLabel}</span>
-                      <code>{previewLanUrl}</code>
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => copyText("lan", previewLanUrl)}
+                        onClick={handleOpenFirewall}
                       >
-                        <Copy size={12} />{" "}
-                        {copiedKey === "lan" ? t.copiedBtn : t.copyUrlBtn}
+                        <ShieldCheck size={13} /> {t.webFirewallBtn} (TCP {portNum})
                       </button>
+                      {fwMsg && <span className="status-pill status-indexed">{fwMsg}</span>}
                     </div>
-                  )
+                  </>
                 ) : (
                   <div className="web-remote-tip">{t.webLanHintOff}</div>
                 )}

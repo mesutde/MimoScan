@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -85,6 +92,7 @@ export function App() {
   const t = TRANSLATIONS[lang];
 
   const [query, setQuery] = useState("");
+  const [committedQuery, setCommittedQuery] = useState("");
   const [useRegex, setUseRegex] = useState(false);
   const [nameOnly, setNameOnly] = useState(false);
   const [searchMode, setSearchMode] = useState<SearchMode>("exact_first");
@@ -287,20 +295,22 @@ export function App() {
 
         if (reqId !== requestCounterRef.current) return;
 
-        setSearchResp(res);
-        setRecords((prev) =>
-          opts?.append ? [...prev, ...res.records] : res.records
-        );
+        startTransition(() => {
+          setSearchResp(res);
+          setRecords((prev) =>
+            opts?.append ? [...prev, ...res.records] : res.records
+          );
 
-        if (!opts?.append) {
-          if (res.records.length > 0) {
-            setSelectedRecord(res.records[0]);
-          } else {
-            setSelectedRecord(null);
-            setRawText(null);
-            setFragments([]);
+          if (!opts?.append) {
+            if (res.records.length > 0) {
+              setSelectedRecord(res.records[0]);
+            } else {
+              setSelectedRecord(null);
+              setRawText(null);
+              setFragments([]);
+            }
           }
-        }
+        });
         if (opts?.recordHistory) {
           api.getSearchHistory(15).then(setHistory).catch(() => {});
         }
@@ -326,11 +336,32 @@ export function App() {
   );
 
   useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setCommittedQuery("");
+      return;
+    }
+    if (trimmed.length === 1 && !trimmed.startsWith("@")) {
+      return;
+    }
     const timer = setTimeout(() => {
-      executeSearch(query, { offset: 0, append: false, recordHistory: false });
-    }, 180);
+      setCommittedQuery(trimmed);
+    }, 280);
     return () => clearTimeout(timer);
-  }, [query, executeSearch]);
+  }, [query]);
+
+  useEffect(() => {
+    executeSearch(committedQuery, {
+      offset: 0,
+      append: false,
+      recordHistory: false,
+    });
+  }, [committedQuery, executeSearch]);
+
+  const applyQueryImmediate = (val: string) => {
+    setQuery(val);
+    setCommittedQuery(val.trim());
+  };
 
   const loadPreviewForRecord = useCallback(
     async (fid: string, currentQuery: string, regexFlag: boolean) => {
@@ -365,7 +396,7 @@ export function App() {
 
     Promise.all([
       api.getRawTextByFid(selectedRecord.fid),
-      api.getFragmentAll(selectedRecord.fid, query, 150, useRegex),
+      api.getFragmentAll(selectedRecord.fid, committedQuery, 150, useRegex),
     ])
       .then(([raw, frag]) => {
         if (cancelled) return;
@@ -383,7 +414,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedRecord?.fid, query, useRegex]);
+  }, [selectedRecord?.fid, committedQuery, useRegex]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -489,7 +520,7 @@ export function App() {
     setDatePreset(s.datePreset || "all");
     setFilterDir(s.filterDir || "all");
     setSortBy(s.sortBy || "score_desc");
-    setQuery(s.query);
+    applyQueryImmediate(s.query);
   };
 
   const selectedFidSet = useMemo(
@@ -665,7 +696,7 @@ export function App() {
     searchResp !== null && records.length < searchResp.totalHits;
   const allSelected =
     records.length > 0 && records.every((r) => selectedFidSet.has(r.fid));
-  const versionStr = status?.version || "0.5.0";
+  const versionStr = status?.version || "0.6.0";
 
   return (
     <div className="app-shell">
@@ -709,7 +740,9 @@ export function App() {
                 if (e.key === "Enter") {
                   setShowHistory(false);
                   setShowPresets(false);
-                  executeSearch(query, {
+                  const trimmed = query.trim();
+                  setCommittedQuery(trimmed);
+                  executeSearch(trimmed, {
                     offset: 0,
                     append: false,
                     recordHistory: true,
@@ -725,7 +758,7 @@ export function App() {
               <button
                 className="icon-clear"
                 onClick={() => {
-                  setQuery("");
+                  applyQueryImmediate("");
                   searchInputRef.current?.focus();
                 }}
                 title={t.clear}
@@ -809,7 +842,7 @@ export function App() {
                   onClick={() => {
                     setUseRegex(false);
                     setNameOnly(false);
-                    setQuery(p.token);
+                    applyQueryImmediate(p.token);
                     setShowPresets(false);
                     searchInputRef.current?.focus();
                   }}
@@ -878,7 +911,7 @@ export function App() {
                     key={item.query}
                     className="dropdown-item"
                     onClick={() => {
-                      setQuery(item.query);
+                      applyQueryImmediate(item.query);
                       setShowHistory(false);
                     }}
                   >
@@ -1009,7 +1042,7 @@ export function App() {
                 <button
                   key={c.id}
                   className={`pill ${category === c.id ? "active" : ""}`}
-                  onClick={() => setCategory(c.id)}
+                  onClick={() => startTransition(() => setCategory(c.id))}
                 >
                   {c.label}
                   {cnt !== null ? ` (${cnt.toLocaleString(localeStr)})` : ""}
@@ -1037,7 +1070,7 @@ export function App() {
 
           <select
             value={sizePreset}
-            onChange={(e) => setSizePreset(e.target.value)}
+            onChange={(e) => startTransition(() => setSizePreset(e.target.value))}
           >
             <option value="all">{t.sizeAll}</option>
             <option value="tiny">&lt; 100 KB</option>
@@ -1048,7 +1081,7 @@ export function App() {
 
           <select
             value={datePreset}
-            onChange={(e) => setDatePreset(e.target.value)}
+            onChange={(e) => startTransition(() => setDatePreset(e.target.value))}
           >
             <option value="all">{t.dateAll}</option>
             <option value="today">{t.dateToday}</option>
@@ -1059,7 +1092,7 @@ export function App() {
 
           <select
             value={filterDir}
-            onChange={(e) => setFilterDir(e.target.value)}
+            onChange={(e) => startTransition(() => setFilterDir(e.target.value))}
           >
             <option value="all">{t.folderAll}</option>
             {roots.map((r) => (
@@ -1072,7 +1105,9 @@ export function App() {
           <select
             className="search-mode-select"
             value={searchMode}
-            onChange={(e) => setSearchMode(e.target.value as SearchMode)}
+            onChange={(e) =>
+              startTransition(() => setSearchMode(e.target.value as SearchMode))
+            }
             title={t.modeExactFirst}
           >
             <option value="exact_first">{t.modeExactFirst}</option>
@@ -1080,7 +1115,10 @@ export function App() {
             <option value="broad">{t.modeBroad}</option>
           </select>
 
-          <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+          <select
+            value={sortBy}
+            onChange={(e) => startTransition(() => setSortBy(e.target.value))}
+          >
             <option value="score_desc">{t.sortScore}</option>
             <option value="mtime_desc">{t.sortMtimeDesc}</option>
             <option value="mtime_asc">{t.sortMtimeAsc}</option>
@@ -1269,7 +1307,7 @@ export function App() {
                         onClick={() => {
                           setUseRegex(ex.includes("[\\s-]"));
                           setNameOnly(false);
-                          setQuery(ex);
+                          applyQueryImmediate(ex);
                         }}
                       >
                         {ex}
@@ -1402,7 +1440,7 @@ export function App() {
                     className="btn"
                     disabled={searching}
                     onClick={() =>
-                      executeSearch(query, {
+                      executeSearch(committedQuery, {
                         offset: records.length,
                         append: true,
                       })
@@ -1492,7 +1530,7 @@ export function App() {
                     className="btn"
                     disabled={searching}
                     onClick={() =>
-                      executeSearch(query, {
+                      executeSearch(committedQuery, {
                         offset: records.length,
                         append: true,
                       })
@@ -1667,6 +1705,7 @@ export function App() {
           httpApiUrl={status?.httpApiUrl ?? ""}
           httpLanUrl={status?.httpLanUrl ?? ""}
           detectedLanIp={status?.detectedLanIp ?? ""}
+          detectedLanIps={status?.detectedLanIps ?? []}
           availableOcrEngines={status?.availableOcrEngines ?? []}
           t={t}
           onSaveSettings={async (next) => {

@@ -21,15 +21,66 @@ pub struct HttpApiService {
     worker_exited: Mutex<Option<Arc<AtomicBool>>>,
 }
 
-pub fn local_lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() {
-        None
-    } else {
-        Some(ip.to_string())
+pub fn list_lan_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    let mut push_unique = |ip: String| {
+        let trimmed = ip.trim().to_string();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("127.")
+            && !trimmed.starts_with("169.254.")
+            && !ips.contains(&trimmed)
+        {
+            ips.push(trimmed);
+        }
+    };
+
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if !local.ip().is_loopback() {
+                    push_unique(local.ip().to_string());
+                }
+            }
+        }
     }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if let Ok(out) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notmatch 'vEthernet|WSL|Loopback|VirtualBox|VMware' } | Sort-Object InterfaceMetric | Select-Object -ExpandProperty IPAddress",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    push_unique(line.to_string());
+                }
+            }
+        }
+    }
+
+    ips.sort_by_key(|ip| {
+        if ip.starts_with("192.168.") {
+            0
+        } else if ip.starts_with("10.") {
+            1
+        } else {
+            2
+        }
+    });
+    ips
+}
+
+pub fn local_lan_ip() -> Option<String> {
+    list_lan_ips().into_iter().next()
 }
 
 impl HttpApiService {
@@ -154,157 +205,16 @@ impl HttpApiService {
         let token_req = access_token.trim().to_string();
 
         std::thread::spawn(move || {
-            for mut req in server.incoming_requests() {
+            for req in server.incoming_requests() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let raw_url = req.url().to_string();
-                let (path, query_str) = raw_url.split_once('?').unwrap_or((&raw_url, ""));
-                let params = parse_query_params(query_str);
-                let method = req.method().clone();
-
-                if method == Method::Get && (path == "/" || path == "/index.html") {
-                    let _ = req.respond(html_response(200, WEB_UI_HTML));
-                    continue;
-                }
-
-                if method == Method::Get && path == "/health" {
-                    let body = json!({
-                        "ok": true,
-                        "app": "MimoScan",
-                        "version": "0.5.0",
-                        "authRequired": !token_req.is_empty(),
-                    })
-                    .to_string();
-                    let _ = req.respond(json_response(200, body));
-                    continue;
-                }
-
-                // Token check for API / download / RPC / MCP endpoints when configured
-                if !token_req.is_empty() {
-                    let header_tok = req
-                        .headers()
-                        .iter()
-                        .find(|h| h.field.equiv("X-MimoScan-Token"))
-                        .map(|h| h.value.as_str().trim().to_string());
-                    let query_tok = params.get("token").cloned();
-                    let ok = header_tok.as_deref() == Some(token_req.as_str())
-                        || query_tok.as_deref() == Some(token_req.as_str());
-                    if !ok {
-                        let _ = req.respond(json_response(
-                            401,
-                            json!({ "error": "Erişim reddedildi: geçerli PIN/Token gerekli." }).to_string(),
-                        ));
-                        continue;
-                    }
-                }
-
-                if method == Method::Get && path == "/api/search" {
-                    let q = params.get("q").cloned().unwrap_or_default();
-                    let cat = params.get("cat").cloned().filter(|s| !s.is_empty());
-                    let use_regex = params.get("regex").map(|v| v == "1" || v == "true").unwrap_or(false);
-                    let name_only = params.get("nameOnly").map(|v| v == "1" || v == "true").unwrap_or(false);
-                    let limit = params
-                        .get("limit")
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(60)
-                        .clamp(1, 200);
-                    let offset = params
-                        .get("offset")
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0);
-
-                    let search_req = SearchRequest {
-                        query: q,
-                        limit,
-                        offset,
-                        file_category: cat,
-                        use_regex,
-                        name_only,
-                        ..Default::default()
-                    };
-                    match db.search(&search_req) {
-                        Ok(res) => {
-                            let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
-                            let _ = req.respond(json_response(200, body));
-                        }
-                        Err(e) => {
-                            let _ = req.respond(json_response(500, json!({ "error": e }).to_string()));
-                        }
-                    }
-                    continue;
-                }
-
-                if method == Method::Get && path == "/api/preview" {
-                    let fid = params.get("fid").cloned().unwrap_or_default();
-                    match db.get_raw_text_by_fid(&fid) {
-                        Ok(res) => {
-                            let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
-                            let _ = req.respond(json_response(200, body));
-                        }
-                        Err(e) => {
-                            let _ = req.respond(json_response(404, json!({ "error": e }).to_string()));
-                        }
-                    }
-                    continue;
-                }
-
-                if method == Method::Get && path == "/download" {
-                    let fid = params.get("fid").cloned().unwrap_or_default();
-                    match db.get_file_path_by_fid(&fid) {
-                        Ok(file_path) => {
-                            let p = Path::new(&file_path);
-                            if let Ok(file) = File::open(p) {
-                                let fname = p
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().replace('"', "_"))
-                                    .unwrap_or_else(|| "download.bin".to_string());
-                                let ct = Header::from_bytes(
-                                    &b"Content-Type"[..],
-                                    &b"application/octet-stream"[..],
-                                )
-                                .unwrap();
-                                let cd = Header::from_bytes(
-                                    &b"Content-Disposition"[..],
-                                    format!("attachment; filename=\"{fname}\"").as_bytes(),
-                                )
-                                .unwrap();
-                                let resp = Response::from_file(file).with_header(ct).with_header(cd);
-                                let _ = req.respond(resp);
-                            } else {
-                                let _ = req.respond(json_response(
-                                    404,
-                                    json!({ "error": "Dosya diskte bulunamadı." }).to_string(),
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            let _ = req.respond(json_response(404, json!({ "error": e }).to_string()));
-                        }
-                    }
-                    continue;
-                }
-
-                if method == Method::Post && (path == "/rpc" || path == "/mcp") {
-                    let mut raw = String::new();
-                    let _ = req.as_reader().read_to_string(&mut raw);
-                    let resp_body = if path == "/mcp" {
-                        handle_mcp(&db, &indexer, &raw)
-                    } else {
-                        handle_rpc(&db, &indexer, &raw)
-                    };
-                    let _ = req.respond(json_response(200, resp_body));
-                    continue;
-                }
-
-                let _ = req.respond(json_response(
-                    404,
-                    json!({
-                        "error": "Not found",
-                        "endpoints": ["/", "/api/search", "/api/preview", "/download", "/health", "/rpc", "/mcp"]
-                    })
-                    .to_string(),
-                ));
+                let db_c = Arc::clone(&db);
+                let idx_c = Arc::clone(&indexer);
+                let tok_c = token_req.clone();
+                std::thread::spawn(move || {
+                    handle_http_request(req, &db_c, &idx_c, &tok_c);
+                });
             }
             running.store(false, Ordering::SeqCst);
             exited.store(true, Ordering::SeqCst);
@@ -312,6 +222,166 @@ impl HttpApiService {
 
         Ok(())
     }
+}
+
+fn handle_http_request(
+    mut req: tiny_http::Request,
+    db: &Arc<IndexDb>,
+    indexer: &Arc<IndexerService>,
+    token_req: &str,
+) {
+    let raw_url = req.url().to_string();
+    let (path, query_str) = raw_url.split_once('?').unwrap_or((&raw_url, ""));
+    let params = parse_query_params(query_str);
+    let method = req.method().clone();
+
+    if method == Method::Get && path == "/favicon.ico" {
+        let _ = req.respond(Response::empty(StatusCode(204)));
+        return;
+    }
+
+    if method == Method::Get && (path == "/" || path == "/index.html") {
+        let _ = req.respond(html_response(200, WEB_UI_HTML));
+        return;
+    }
+
+    if method == Method::Get && path == "/health" {
+        let body = json!({
+            "ok": true,
+            "app": "MimoScan",
+            "version": "0.6.0",
+            "authRequired": !token_req.is_empty(),
+        })
+        .to_string();
+        let _ = req.respond(json_response(200, body));
+        return;
+    }
+
+    // Token check for API / download / RPC / MCP endpoints when configured
+    if !token_req.is_empty() {
+        let header_tok = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("X-MimoScan-Token"))
+            .map(|h| h.value.as_str().trim().to_string());
+        let query_tok = params.get("token").cloned();
+        let ok = header_tok.as_deref() == Some(token_req)
+            || query_tok.as_deref() == Some(token_req);
+        if !ok {
+            let _ = req.respond(json_response(
+                401,
+                json!({ "error": "Erişim reddedildi: geçerli PIN/Token gerekli." }).to_string(),
+            ));
+            return;
+        }
+    }
+
+    if method == Method::Get && path == "/api/search" {
+        let q = params.get("q").cloned().unwrap_or_default();
+        let cat = params.get("cat").cloned().filter(|s| !s.is_empty());
+        let use_regex = params.get("regex").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let name_only = params.get("nameOnly").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(60)
+            .clamp(1, 200);
+        let offset = params
+            .get("offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let search_req = SearchRequest {
+            query: q,
+            limit,
+            offset,
+            file_category: cat,
+            use_regex,
+            name_only,
+            ..Default::default()
+        };
+        match db.search(&search_req) {
+            Ok(res) => {
+                let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
+                let _ = req.respond(json_response(200, body));
+            }
+            Err(e) => {
+                let _ = req.respond(json_response(500, json!({ "error": e }).to_string()));
+            }
+        }
+        return;
+    }
+
+    if method == Method::Get && path == "/api/preview" {
+        let fid = params.get("fid").cloned().unwrap_or_default();
+        match db.get_raw_text_by_fid(&fid) {
+            Ok(res) => {
+                let body = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
+                let _ = req.respond(json_response(200, body));
+            }
+            Err(e) => {
+                let _ = req.respond(json_response(404, json!({ "error": e }).to_string()));
+            }
+        }
+        return;
+    }
+
+    if method == Method::Get && path == "/download" {
+        let fid = params.get("fid").cloned().unwrap_or_default();
+        match db.get_file_path_by_fid(&fid) {
+            Ok(file_path) => {
+                let p = Path::new(&file_path);
+                if let Ok(file) = File::open(p) {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().replace('"', "_"))
+                        .unwrap_or_else(|| "download.bin".to_string());
+                    let ct = Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"application/octet-stream"[..],
+                    )
+                    .unwrap();
+                    let cd = Header::from_bytes(
+                        &b"Content-Disposition"[..],
+                        format!("attachment; filename=\"{fname}\"").as_bytes(),
+                    )
+                    .unwrap();
+                    let resp = Response::from_file(file).with_header(ct).with_header(cd);
+                    let _ = req.respond(resp);
+                } else {
+                    let _ = req.respond(json_response(
+                        404,
+                        json!({ "error": "Dosya diskte bulunamadı." }).to_string(),
+                    ));
+                }
+            }
+            Err(e) => {
+                let _ = req.respond(json_response(404, json!({ "error": e }).to_string()));
+            }
+        }
+        return;
+    }
+
+    if method == Method::Post && (path == "/rpc" || path == "/mcp") {
+        let mut raw = String::new();
+        let _ = req.as_reader().read_to_string(&mut raw);
+        let resp_body = if path == "/mcp" {
+            handle_mcp(db, indexer, &raw)
+        } else {
+            handle_rpc(db, indexer, &raw)
+        };
+        let _ = req.respond(json_response(200, resp_body));
+        return;
+    }
+
+    let _ = req.respond(json_response(
+        404,
+        json!({
+            "error": "Not found",
+            "endpoints": ["/", "/api/search", "/api/preview", "/download", "/health", "/rpc", "/mcp"]
+        })
+        .to_string(),
+    ));
 }
 
 fn parse_query_params(qs: &str) -> HashMap<String, String> {
@@ -353,19 +423,26 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn html_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
-        .unwrap();
+    let ct = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+    let cc = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap();
+    let cn = Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap();
     Response::from_string(body)
         .with_status_code(StatusCode(status))
-        .with_header(header)
+        .with_header(ct)
+        .with_header(cc)
+        .with_header(cn)
 }
 
 fn json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
-        .unwrap();
+    let ct =
+        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+    let cc = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap();
+    let cn = Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap();
     Response::from_string(body)
         .with_status_code(StatusCode(status))
-        .with_header(header)
+        .with_header(ct)
+        .with_header(cc)
+        .with_header(cn)
 }
 
 fn handle_rpc(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> String {
@@ -396,7 +473,7 @@ fn handle_mcp(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> St
             "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "mimoscan-mcp", "version": "0.5.0" },
+                "serverInfo": { "name": "mimoscan-mcp", "version": "0.6.0" },
                 "capabilities": { "tools": {} }
             }
         })
@@ -450,7 +527,7 @@ fn dispatch_method(
             Ok(json!({
                 "started": true,
                 "app": "MimoScan",
-                "version": "0.5.0",
+                "version": "0.6.0",
                 "indexedFiles": indexed_files,
                 "totalBytes": total_bytes,
                 "rootCount": root_count,
@@ -529,7 +606,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MimoScan Web v0.5.0 — Uzaktan Arama & İndirme</title>
+<title>MimoScan Web v0.6.0 — Uzaktan Arama & İndirme</title>
 <style>
   :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #3b82f6; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
@@ -560,7 +637,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">v0.5.0</span></h1>
+      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">v0.6.0</span></h1>
       <div class="sub">Yerel &amp; Uzak Arşiv Arama ve İndirme Arayüzü</div>
     </div>
     <input id="tok" type="password" placeholder="PIN / Token (gerekiyorsa)" style="max-width:210px;flex:0 0 auto" />

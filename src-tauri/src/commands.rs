@@ -93,7 +93,8 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let (http_api_running, http_api_url, http_lan_url) = state.http_api.is_running();
-    let detected_lan_ip = anytext_engine::http_api::local_lan_ip().unwrap_or_default();
+    let detected_lan_ips = anytext_engine::http_api::list_lan_ips();
+    let detected_lan_ip = detected_lan_ips.first().cloned().unwrap_or_default();
 
     Ok(EngineStatus {
         started: true,
@@ -111,66 +112,88 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         http_api_url,
         http_lan_url,
         detected_lan_ip,
+        detected_lan_ips,
         available_ocr_engines: detect_ocr_engines(),
         progress: state.indexer.progress_snapshot(),
     })
 }
 
 #[tauri::command]
-pub fn search(state: State<'_, AppState>, request: SearchRequest) -> Result<SearchResponse, String> {
-    state.db.search(&request)
-}
-
-#[tauri::command]
-pub fn get_result(
+pub async fn search(
     state: State<'_, AppState>,
     request: SearchRequest,
 ) -> Result<SearchResponse, String> {
-    state.db.search(&request)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.search(&request))
+        .await
+        .map_err(|e| format!("Arama görevi hatası: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_fragment(
+pub async fn get_result(
+    state: State<'_, AppState>,
+    request: SearchRequest,
+) -> Result<SearchResponse, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.search(&request))
+        .await
+        .map_err(|e| format!("Arama görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_fragment(
     state: State<'_, AppState>,
     fid: String,
     query: String,
     limit: Option<usize>,
     use_regex: Option<bool>,
 ) -> Result<GetFragmentResponse, String> {
-    state
-        .db
-        .get_fragments(&fid, &query, limit.unwrap_or(5), use_regex.unwrap_or(false))
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.get_fragments(&fid, &query, limit.unwrap_or(5), use_regex.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Fragment görevi hatası: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_fragment_all(
+pub async fn get_fragment_all(
     state: State<'_, AppState>,
     fid: String,
     query: String,
     limit: Option<usize>,
     use_regex: Option<bool>,
 ) -> Result<GetFragmentResponse, String> {
-    state
-        .db
-        .get_fragments(&fid, &query, limit.unwrap_or(150), use_regex.unwrap_or(false))
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.get_fragments(&fid, &query, limit.unwrap_or(150), use_regex.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Fragment görevi hatası: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_raw_text_by_fid(
+pub async fn get_raw_text_by_fid(
     state: State<'_, AppState>,
     fid: String,
 ) -> Result<RawTextResponse, String> {
-    state.db.get_raw_text_by_fid(&fid)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.get_raw_text_by_fid(&fid))
+        .await
+        .map_err(|e| format!("Önizleme görevi hatası: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_text_window(
+pub async fn get_text_window(
     state: State<'_, AppState>,
     fid: String,
     start_line: usize,
     line_count: usize,
 ) -> Result<TextWindowResponse, String> {
-    state.db.get_text_window(&fid, start_line, line_count)
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.get_text_window(&fid, start_line, line_count))
+        .await
+        .map_err(|e| format!("Metin penceresi görevi hatası: {e}"))?
 }
 
 #[tauri::command]
@@ -296,17 +319,77 @@ pub fn update_settings(
 }
 
 #[tauri::command]
-pub fn get_index_stats_report(
+pub async fn get_index_stats_report(
     state: State<'_, AppState>,
     status_filter: Option<String>,
     search_filter: Option<String>,
     limit: Option<usize>,
 ) -> Result<IndexStatsReport, String> {
-    state.db.get_index_stats_report(
-        status_filter.as_deref(),
-        search_filter.as_deref(),
-        limit.unwrap_or(600),
-    )
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        db.get_index_stats_report(
+            status_filter.as_deref(),
+            search_filter.as_deref(),
+            limit.unwrap_or(600),
+        )
+    })
+    .await
+    .map_err(|e| format!("İstatistik görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_firewall_port(port: u16) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::process::CommandExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let rule_name = format!("MimoScan Web Server (TCP-{port})");
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule_name}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let args = format!(
+            "advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol=TCP localport={port} profile=any"
+        );
+        let op: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new("netsh.exe").encode_wide().chain(Some(0)).collect();
+        let params: Vec<u16> = OsStr::new(&args).encode_wide().chain(Some(0)).collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_HIDE,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err("Güvenlik duvarı izni verilemedi veya yönetici onayı reddedildi.".to_string());
+        }
+        Ok(format!(
+            "TCP {port} portu Windows Güvenlik Duvarı'nda açıldı ({rule_name})."
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Ok("Windows dışı sistemde otomatik kural atlandı.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -446,8 +529,23 @@ fn compact_doc_text(s: &str) -> String {
 }
 
 #[tauri::command]
-pub fn merge_files_to_markdown_and_pdf(
+pub async fn merge_files_to_markdown_and_pdf(
     state: State<'_, AppState>,
+    paths: Vec<String>,
+    md_path: Option<String>,
+    pdf_path: Option<String>,
+    doc_title: Option<String>,
+) -> Result<MergeExportResult, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        merge_files_to_markdown_and_pdf_sync(&db, paths, md_path, pdf_path, doc_title)
+    })
+    .await
+    .map_err(|e| format!("Birleştirme görevi hatası: {e}"))?
+}
+
+fn merge_files_to_markdown_and_pdf_sync(
+    db: &Arc<IndexDb>,
     paths: Vec<String>,
     md_path: Option<String>,
     pdf_path: Option<String>,
@@ -460,7 +558,7 @@ pub fn merge_files_to_markdown_and_pdf(
         return Err("En az bir çıktı formatı (Markdown veya PDF) seçin.".to_string());
     }
 
-    let settings = state.db.get_settings().unwrap_or_default();
+    let settings = db.get_settings().unwrap_or_default();
     let title = doc_title
         .as_deref()
         .map(str::trim)
@@ -796,7 +894,7 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $sc = $sh.CreateShortcut($lnk); \
              $sc.TargetPath = '{exe_esc}'; \
              $sc.WorkingDirectory = '{dir_esc}'; \
-             $sc.Description = 'MimoScan v0.5.0 Local Full-Text Search'; \
+             $sc.Description = 'MimoScan v0.6.0 Local Full-Text Search'; \
              $sc.Save(); \
              Write-Output $lnk"
         );

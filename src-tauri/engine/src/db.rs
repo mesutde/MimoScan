@@ -10,9 +10,9 @@ use crate::query::{
 use crate::smart_patterns::{find_smart_matches_in_line, parse_smart_query, SmartPatternKind};
 use chrono::{Duration, Local, TimeZone};
 use regex::{Regex, RegexBuilder};
-use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, types::Value, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -20,7 +20,7 @@ use std::time::Instant;
 const MARK_START: &str = "[[H]]";
 const MARK_END: &str = "[[/H]]";
 const MAX_PREVIEW_CHARS: usize = 150_000;
-const LARGE_BLOB_SNIPPET_SKIP_BYTES: i64 = 2 * 1024 * 1024;
+const LARGE_BLOB_SNIPPET_SKIP_BYTES: i64 = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FileUpsert {
@@ -68,6 +68,17 @@ fn decompress_zstd(blob: &[u8]) -> String {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => String::from_utf8_lossy(blob).into_owned(),
     }
+}
+
+fn decompress_zstd_prefix(blob: &[u8], max_bytes: usize) -> String {
+    if let Ok(dec) = zstd::stream::read::Decoder::new(blob) {
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        if dec.take(max_bytes as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            return String::from_utf8_lossy(&buf).into_owned();
+        }
+    }
+    let slice = &blob[..blob.len().min(max_bytes)];
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 /// Stream-decode a Zstd blob line by line with minimal RAM footprint, stopping early
@@ -295,6 +306,51 @@ impl IndexDb {
             conn: Mutex::new(conn),
             db_path,
         })
+    }
+
+    /// Opens an independent read-only WAL connection so concurrent searches, filters,
+    /// and previews never block on background indexing writes.
+    fn open_read_conn(&self) -> Option<Connection> {
+        if self.db_path.as_os_str().is_empty() || self.db_path == Path::new(":memory:") {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 2500;",
+        );
+        Some(conn)
+    }
+
+    fn with_read_conn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        if let Some(rc) = self.open_read_conn() {
+            return f(&rc);
+        }
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        f(&guard)
+    }
+
+    fn record_history_nonblocking(&self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.conn.try_lock() {
+            let now = chrono::Utc::now().timestamp_millis();
+            let _ = conn.execute(
+                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
+                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
+                params![q, now],
+            );
+        }
     }
 
     fn run_migrations(conn: &mut Connection) -> Result<(), String> {
@@ -1323,45 +1379,54 @@ impl IndexDb {
 
         // Default "exact_first": exact matches (incl. adjacent order-insensitive Excel/CSV terms) ALWAYS rank first,
         // while prefix/partial matches (e.g. DEMİRCİOĞLU for demirci*) append cleanly below them!
-        if let Ok(prefix_compiled) = compile_comprehensive_prefix_query(&req.query) {
-            if prefix_compiled.fts_match != compiled.fts_match {
-                let mut broad_req = req.clone();
-                broad_req.offset = 0;
-                broad_req.limit = (req.offset + req.limit).clamp(50, 250);
-                broad_req.record_history = false;
+        if req.offset == 0
+            && exact_resp.records.len() < req.limit
+            && req.query.trim().chars().count() >= 2
+        {
+            if let Ok(prefix_compiled) = compile_comprehensive_prefix_query(&req.query) {
+                if prefix_compiled.fts_match != compiled.fts_match {
+                    let mut broad_req = req.clone();
+                    broad_req.offset = 0;
+                    broad_req.limit = req.limit.clamp(50, 120);
+                    broad_req.record_history = false;
 
-                if let Ok(broad_resp) = self.run_fts_compiled(&broad_req, prefix_compiled, started, false) {
-                    if broad_resp.total_hits > exact_resp.total_hits {
-                        let existing_fids: std::collections::HashSet<String> = exact_resp
-                            .records
-                            .iter()
-                            .map(|r| r.fid.clone())
-                            .collect();
-                        let extra: Vec<SearchResultRecord> = broad_resp
-                            .records
-                            .into_iter()
-                            .filter(|r| !existing_fids.contains(&r.fid))
-                            .map(|mut r| {
-                                r.exact_match = false;
-                                r
-                            })
-                            .collect();
+                    if let Ok(broad_resp) =
+                        self.run_fts_compiled(&broad_req, prefix_compiled, started, false)
+                    {
+                        if broad_resp.total_hits > exact_resp.total_hits {
+                            let existing_fids: std::collections::HashSet<String> = exact_resp
+                                .records
+                                .iter()
+                                .map(|r| r.fid.clone())
+                                .collect();
+                            let extra: Vec<SearchResultRecord> = broad_resp
+                                .records
+                                .into_iter()
+                                .filter(|r| !existing_fids.contains(&r.fid))
+                                .map(|mut r| {
+                                    r.exact_match = false;
+                                    r
+                                })
+                                .collect();
 
-                        let extra_total = broad_resp.total_hits.saturating_sub(exact_resp.total_hits);
-                        for (cat, cnt) in broad_resp.category_counts {
-                            let cur = exact_resp.category_counts.entry(cat).or_insert(0);
-                            if cnt > *cur {
-                                *cur = cnt;
+                            let extra_total =
+                                broad_resp.total_hits.saturating_sub(exact_resp.total_hits);
+                            for (cat, cnt) in broad_resp.category_counts {
+                                let cur = exact_resp.category_counts.entry(cat).or_insert(0);
+                                if cnt > *cur {
+                                    *cur = cnt;
+                                }
                             }
-                        }
 
-                        if exact_resp.records.len() < req.limit {
-                            let room = req.limit - exact_resp.records.len();
-                            exact_resp.records.extend(extra.into_iter().take(room));
-                        }
-                        exact_resp.total_hits += extra_total;
-                        if extra_total > 0 {
-                            exact_resp.fts_query = format!("{} + [Benzer/Ön-ek]", exact_resp.fts_query);
+                            if exact_resp.records.len() < req.limit {
+                                let room = req.limit - exact_resp.records.len();
+                                exact_resp.records.extend(extra.into_iter().take(room));
+                            }
+                            exact_resp.total_hits += extra_total;
+                            if extra_total > 0 {
+                                exact_resp.fts_query =
+                                    format!("{} + [Benzer/Ön-ek]", exact_resp.fts_query);
+                            }
                         }
                     }
                 }
@@ -1415,210 +1480,234 @@ impl IndexDb {
         append_metadata_filters(req, &mut base_clauses, &mut base_binds);
 
         let base_where_sql = base_clauses.join(" AND ");
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
         let join_sql = if compiled.fts_match.is_some() {
             "FROM files_dic JOIN files f ON f.fid = files_dic.rowid"
         } else {
             "FROM files f"
         };
 
-        let mut category_counts: HashMap<String, usize> = HashMap::new();
-        let cat_count_sql =
-            format!("SELECT f.category, COUNT(*) {join_sql} WHERE {base_where_sql} GROUP BY f.category");
-        if let Ok(mut stmt) = conn.prepare(&cat_count_sql) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(base_binds.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for item in rows.flatten() {
-                    category_counts.insert(item.0, item.1.max(0) as usize);
+        let run_res = self.with_read_conn(|conn| {
+            let mut category_counts: HashMap<String, usize> = HashMap::new();
+            let cat_count_sql =
+                format!("SELECT f.category, COUNT(*) {join_sql} WHERE {base_where_sql} GROUP BY f.category");
+            match conn.prepare(&cat_count_sql) {
+                Ok(mut stmt) => {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params_from_iter(base_binds.iter()), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })
+                    {
+                        for item in rows.flatten() {
+                            category_counts.insert(item.0, item.1.max(0) as usize);
+                        }
+                    }
                 }
+                Err(e) => return Err(format!("QUERY_PARSE_ERR:{e}")),
             }
-        } else {
-            return Ok(SearchResponse {
-                session_id,
-                request_id,
-                total_hits: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                records: Vec::new(),
-                fts_query: compiled.fts_match.unwrap_or_default(),
-                parsed_terms: compiled.positive_terms,
-                query_error: Some("Sorgu sözdizimi SQLite FTS5 ile ayrıştırılamadı.".to_string()),
-                category_counts: HashMap::new(),
-            });
-        }
 
-        let mut where_clauses = base_clauses;
-        let mut bind_values = base_binds;
-        append_category_filter(req, &mut where_clauses, &mut bind_values);
+            let mut where_clauses = base_clauses.clone();
+            let mut bind_values = base_binds.clone();
+            append_category_filter(req, &mut where_clauses, &mut bind_values);
 
-        let where_sql = where_clauses.join(" AND ");
-        let has_fts = compiled.fts_match.is_some();
-        let order_sql = resolve_order_sql(req.sort_by.as_deref(), has_fts);
+            let where_sql = where_clauses.join(" AND ");
+            let has_fts = compiled.fts_match.is_some();
+            let order_sql = resolve_order_sql(req.sort_by.as_deref(), has_fts);
 
-        let count_sql = format!("SELECT COUNT(*) {join_sql} WHERE {where_sql}");
-        let total_hits: usize = match conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_values.iter()),
-            |row| row.get::<_, i64>(0),
-        ) {
-            Ok(c) => c as usize,
-            Err(e) => {
-                return Ok(SearchResponse {
-                    session_id,
-                    request_id,
-                    total_hits: 0,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    records: Vec::new(),
-                    fts_query: compiled.fts_match.unwrap_or_default(),
-                    parsed_terms: compiled.positive_terms,
-                    query_error: Some(format!("Sorgu sözdizimi hatası: {e}")),
-                    category_counts: HashMap::new(),
-                });
-            }
-        };
+            let limit = req.limit.clamp(1, 500) as i64;
+            let offset = req.offset as i64;
+            let limit_idx = bind_values.len() + 1;
+            let offset_idx = bind_values.len() + 2;
 
-        let limit = req.limit.clamp(1, 500) as i64;
-        let offset = req.offset as i64;
-        let limit_idx = bind_values.len() + 1;
-        let offset_idx = bind_values.len() + 2;
+            let (bm25_col, snippet_col, raw_col, raw_join) = if has_fts {
+                (
+                    "bm25(files_dic) AS raw_bm25".to_string(),
+                    format!("snippet(files_dic, 0, '{MARK_START}', '{MARK_END}', ' … ', 24) AS norm_snippet"),
+                    format!("CASE WHEN f.size <= {LARGE_BLOB_SNIPPET_SKIP_BYTES} THEN r.txt_zstd ELSE NULL END"),
+                    "FROM files_dic JOIN files f ON f.fid = files_dic.rowid LEFT JOIN files_raw r ON r.fid = f.fid",
+                )
+            } else {
+                (
+                    "-1.0 AS raw_bm25".to_string(),
+                    "'' AS norm_snippet".to_string(),
+                    format!("CASE WHEN f.size <= {LARGE_BLOB_SNIPPET_SKIP_BYTES} THEN r.txt_zstd ELSE NULL END"),
+                    "FROM files f LEFT JOIN files_raw r ON r.fid = f.fid",
+                )
+            };
 
-        let (bm25_col, snippet_col, raw_col, raw_join) = if has_fts {
-            (
-                "bm25(files_dic) AS raw_bm25".to_string(),
-                format!("snippet(files_dic, 0, '{MARK_START}', '{MARK_END}', ' … ', 24) AS norm_snippet"),
-                format!("CASE WHEN f.size <= {LARGE_BLOB_SNIPPET_SKIP_BYTES} THEN r.txt_zstd ELSE NULL END"),
-                "FROM files_dic JOIN files f ON f.fid = files_dic.rowid LEFT JOIN files_raw r ON r.fid = f.fid",
-            )
-        } else {
-            (
-                "-1.0 AS raw_bm25".to_string(),
-                "'' AS norm_snippet".to_string(),
-                format!("CASE WHEN f.size <= {LARGE_BLOB_SNIPPET_SKIP_BYTES} THEN r.txt_zstd ELSE NULL END"),
-                "FROM files f LEFT JOIN files_raw r ON r.fid = f.fid",
-            )
-        };
+            let search_sql = format!(
+                "SELECT
+                    f.fid,
+                    f.last_modify,
+                    f.size,
+                    f.path,
+                    {bm25_col},
+                    {snippet_col},
+                    {raw_col},
+                    f.name,
+                    f.dir,
+                    f.ext,
+                    f.category,
+                    f.line_count,
+                    f.created_at
+                 {raw_join}
+                 WHERE {where_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            );
 
-        let search_sql = format!(
-            "SELECT
-                f.fid,
-                f.last_modify,
-                f.size,
-                f.path,
-                {bm25_col},
-                {snippet_col},
-                {raw_col},
-                f.name,
-                f.dir,
-                f.ext,
-                f.category,
-                f.line_count,
-                f.created_at
-             {raw_join}
-             WHERE {where_sql}
-             ORDER BY {order_sql}
-             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-        );
+            let mut query_params = bind_values;
+            query_params.push(Value::Integer(limit));
+            query_params.push(Value::Integer(offset));
 
-        let mut query_params = bind_values;
-        query_params.push(Value::Integer(limit));
-        query_params.push(Value::Integer(offset));
+            let mut stmt = conn.prepare(&search_sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, f64>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<Vec<u8>>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
 
-        let mut stmt = conn.prepare(&search_sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, f64>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<Vec<u8>>>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, i64>(12)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
+            let mut records = Vec::new();
+            for (row_idx, r) in rows.enumerate() {
+                let (
+                    fid,
+                    last_modify,
+                    size,
+                    file,
+                    raw_bm25,
+                    norm_snippet,
+                    zstd_blob,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count,
+                    created_at_db,
+                ) = r.map_err(|e| e.to_string())?;
 
-        let mut records = Vec::new();
-        for r in rows {
-            let (
-                fid,
-                last_modify,
-                size,
-                file,
-                raw_bm25,
-                norm_snippet,
-                zstd_blob,
-                name,
-                dir,
-                ext,
-                category,
-                line_count,
-                created_at_db,
-            ) = r.map_err(|e| e.to_string())?;
-
-            let mut adjacent_hit = false;
-            let (snipset, selection) = if let Some(blob) = zstd_blob {
-                let txt = decompress_zstd(&blob);
-                if compiled.positive_terms.len() >= 2 {
-                    adjacent_hit = has_adjacent_pair_order_insensitive(&txt, &compiled.positive_terms);
-                }
-                if compiled.positive_terms.is_empty() {
-                    let preview: String = txt.chars().take(180).collect::<String>().replace('\n', "  ");
-                    (preview, Vec::new())
-                } else if let Some(built) = build_folded_snippet(&txt, &compiled.positive_terms) {
-                    built
+                let mut adjacent_hit = false;
+                let (snipset, selection) = if row_idx < 35 {
+                    if let Some(blob) = zstd_blob {
+                        let txt = decompress_zstd_prefix(&blob, 48 * 1024);
+                        if compiled.positive_terms.len() >= 2 {
+                            adjacent_hit =
+                                has_adjacent_pair_order_insensitive(&txt, &compiled.positive_terms);
+                        }
+                        if compiled.positive_terms.is_empty() {
+                            let preview: String =
+                                txt.chars().take(180).collect::<String>().replace('\n', "  ");
+                            (preview, Vec::new())
+                        } else if let Some(built) =
+                            build_folded_snippet(&txt, &compiled.positive_terms)
+                        {
+                            built
+                        } else {
+                            parse_marked_snippet(&norm_snippet)
+                        }
+                    } else {
+                        let parsed = parse_marked_snippet(&norm_snippet);
+                        if compiled.positive_terms.len() >= 2 {
+                            adjacent_hit = has_adjacent_pair_order_insensitive(
+                                &parsed.0,
+                                &compiled.positive_terms,
+                            );
+                        }
+                        parsed
+                    }
                 } else {
                     parse_marked_snippet(&norm_snippet)
-                }
-            } else {
-                let parsed = parse_marked_snippet(&norm_snippet);
-                if compiled.positive_terms.len() >= 2 {
-                    adjacent_hit = has_adjacent_pair_order_insensitive(&parsed.0, &compiled.positive_terms);
-                }
-                parsed
-            };
+                };
 
-            let name_folded = normalize_turkish_fold(&name);
-            let name_boost = if compiled
-                .positive_terms
-                .iter()
-                .any(|t| name_folded.contains(&normalize_turkish_fold(t)))
-            {
-                5.0
-            } else {
-                0.0
-            };
-            let adj_boost = if adjacent_hit { 500.0 } else { 0.0 };
-            let exact_boost = if mark_exact { 100.0 } else { 0.0 };
-            let score =
-                ((((-raw_bm25).max(0.01) * 10.0) + name_boost + adj_boost + exact_boost) * 100.0)
+                let name_folded = normalize_turkish_fold(&name);
+                let name_boost = if compiled
+                    .positive_terms
+                    .iter()
+                    .any(|t| name_folded.contains(&normalize_turkish_fold(t)))
+                {
+                    5.0
+                } else {
+                    0.0
+                };
+                let adj_boost = if adjacent_hit { 500.0 } else { 0.0 };
+                let exact_boost = if mark_exact { 100.0 } else { 0.0 };
+                let score = ((((-raw_bm25).max(0.01) * 10.0)
+                    + name_boost
+                    + adj_boost
+                    + exact_boost)
+                    * 100.0)
                     .round()
                     / 100.0;
 
-            records.push(SearchResultRecord {
-                fid: fid.to_string(),
-                last_modify,
-                created_at: resolve_created_at(created_at_db, &file),
-                size: size.max(0) as u64,
-                file,
-                score,
-                snipset,
-                selection,
-                name,
-                dir,
-                ext,
-                category,
-                line_count: line_count.max(0) as usize,
-                exact_match: mark_exact,
-            });
-        }
+                records.push(SearchResultRecord {
+                    fid: fid.to_string(),
+                    last_modify,
+                    created_at: resolve_created_at(created_at_db, &file),
+                    size: size.max(0) as u64,
+                    file,
+                    score,
+                    snipset,
+                    selection,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count: line_count.max(0) as usize,
+                    exact_match: mark_exact,
+                });
+            }
+            Ok((category_counts, records))
+        });
+
+        let (category_counts, mut records) = match run_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(msg) = e.strip_prefix("QUERY_PARSE_ERR:") {
+                    return Ok(SearchResponse {
+                        session_id,
+                        request_id,
+                        total_hits: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        records: Vec::new(),
+                        fts_query: compiled.fts_match.unwrap_or_default(),
+                        parsed_terms: compiled.positive_terms,
+                        query_error: Some(format!("Sorgu sözdizimi SQLite FTS5 ile ayrıştırılamadı: {msg}")),
+                        category_counts: HashMap::new(),
+                    });
+                }
+                return Err(e);
+            }
+        };
+
+        let total_hits: usize = match req
+            .file_category
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            Some("office_pdf") => {
+                category_counts.get("office").copied().unwrap_or(0)
+                    + category_counts.get("pdf").copied().unwrap_or(0)
+            }
+            Some("ebook_mindmap") => {
+                category_counts.get("ebook").copied().unwrap_or(0)
+                    + category_counts.get("mindmap").copied().unwrap_or(0)
+                    + category_counts.get("email").copied().unwrap_or(0)
+            }
+            Some(other) => category_counts.get(other).copied().unwrap_or(0),
+            None => category_counts.values().sum(),
+        };
 
         if matches!(req.sort_by.as_deref(), None | Some("score_desc") | Some("")) {
             records.sort_by(|a, b| {
@@ -1628,13 +1717,8 @@ impl IndexDb {
             });
         }
 
-        if req.record_history && !req.query.trim().is_empty() {
-            let now = chrono::Utc::now().timestamp_millis();
-            let _ = conn.execute(
-                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
-                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
-                params![req.query.trim(), now],
-            );
+        if req.record_history {
+            self.record_history_nonblocking(&req.query);
         }
 
         let display_query = compiled.fts_match.unwrap_or_else(|| {
@@ -1691,101 +1775,106 @@ impl IndexDb {
         let mut base_binds = vec![Value::Text(pat)];
         append_metadata_filters(req, &mut base_clauses, &mut base_binds);
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let base_where_sql = base_clauses.join(" AND ");
-        let mut category_counts: HashMap<String, usize> = HashMap::new();
-        let cat_sql = format!(
-            "SELECT f.category, COUNT(*) FROM files f WHERE {base_where_sql} GROUP BY f.category"
-        );
-        if let Ok(mut stmt) = conn.prepare(&cat_sql) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(base_binds.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for item in rows.flatten() {
-                    category_counts.insert(item.0, item.1.max(0) as usize);
+        let (category_counts, total_hits, records) = self.with_read_conn(|conn| {
+            let mut category_counts: HashMap<String, usize> = HashMap::new();
+            let cat_sql = format!(
+                "SELECT f.category, COUNT(*) FROM files f WHERE {base_where_sql} GROUP BY f.category"
+            );
+            if let Ok(mut stmt) = conn.prepare(&cat_sql) {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(base_binds.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for item in rows.flatten() {
+                        category_counts.insert(item.0, item.1.max(0) as usize);
+                    }
                 }
             }
-        }
 
-        let mut where_clauses = base_clauses;
-        let mut bind_values = base_binds;
-        append_category_filter(req, &mut where_clauses, &mut bind_values);
-        let where_sql = where_clauses.join(" AND ");
-        let order_sql = resolve_order_sql(req.sort_by.as_deref(), false);
+            let mut where_clauses = base_clauses.clone();
+            let mut bind_values = base_binds.clone();
+            append_category_filter(req, &mut where_clauses, &mut bind_values);
+            let where_sql = where_clauses.join(" AND ");
+            let order_sql = resolve_order_sql(req.sort_by.as_deref(), false);
 
-        let count_sql = format!("SELECT COUNT(*) FROM files f WHERE {where_sql}");
-        let total_hits: usize = conn
-            .query_row(
-                &count_sql,
-                rusqlite::params_from_iter(bind_values.iter()),
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|c| c.max(0) as usize)
-            .unwrap_or(0);
+            let total_hits: usize = match req
+                .file_category
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "all")
+            {
+                Some("office_pdf") => {
+                    category_counts.get("office").copied().unwrap_or(0)
+                        + category_counts.get("pdf").copied().unwrap_or(0)
+                }
+                Some("ebook_mindmap") => {
+                    category_counts.get("ebook").copied().unwrap_or(0)
+                        + category_counts.get("mindmap").copied().unwrap_or(0)
+                        + category_counts.get("email").copied().unwrap_or(0)
+                }
+                Some(other) => category_counts.get(other).copied().unwrap_or(0),
+                None => category_counts.values().sum(),
+            };
 
-        let limit = req.limit.clamp(1, 500) as i64;
-        let offset = req.offset as i64;
-        let lim_idx = bind_values.len() + 1;
-        let off_idx = bind_values.len() + 2;
-        bind_values.push(Value::Integer(limit));
-        bind_values.push(Value::Integer(offset));
+            let limit = req.limit.clamp(1, 500) as i64;
+            let offset = req.offset as i64;
+            let lim_idx = bind_values.len() + 1;
+            let off_idx = bind_values.len() + 2;
+            bind_values.push(Value::Integer(limit));
+            bind_values.push(Value::Integer(offset));
 
-        let sql = format!(
-            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at
-             FROM files f
-             WHERE {where_sql}
-             ORDER BY {order_sql}
-             LIMIT ?{lim_idx} OFFSET ?{off_idx}"
-        );
+            let sql = format!(
+                "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at
+                 FROM files f
+                 WHERE {where_sql}
+                 ORDER BY {order_sql}
+                 LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+            );
 
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
 
-        let mut records = Vec::new();
-        for item in rows {
-            let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db) =
-                item.map_err(|e| e.to_string())?;
-            let selection = find_folded_selections_utf16(&file, &[q.to_string()]);
-            records.push(SearchResultRecord {
-                fid: fid.to_string(),
-                last_modify,
-                created_at: resolve_created_at(created_at_db, &file),
-                size: size.max(0) as u64,
-                file: file.clone(),
-                score: 10.0,
-                snipset: file,
-                selection,
-                name,
-                dir,
-                ext,
-                category,
-                line_count: line_count.max(0) as usize,
-                exact_match: true,
-            });
-        }
+            let mut records = Vec::new();
+            for item in rows {
+                let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db) =
+                    item.map_err(|e| e.to_string())?;
+                let selection = find_folded_selections_utf16(&file, &[q.to_string()]);
+                records.push(SearchResultRecord {
+                    fid: fid.to_string(),
+                    last_modify,
+                    created_at: resolve_created_at(created_at_db, &file),
+                    size: size.max(0) as u64,
+                    file: file.clone(),
+                    score: 10.0,
+                    snipset: file,
+                    selection,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count: line_count.max(0) as usize,
+                    exact_match: true,
+                });
+            }
+            Ok((category_counts, total_hits, records))
+        })?;
 
         if req.record_history {
-            let now = chrono::Utc::now().timestamp_millis();
-            let _ = conn.execute(
-                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
-                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
-                params![q, now],
-            );
+            self.record_history_nonblocking(q);
         }
 
         Ok(SearchResponse {
@@ -1853,93 +1942,95 @@ impl IndexDb {
              WHERE {where_sql}"
         );
 
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(base_binds.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, Vec<u8>>(10)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
+        let (category_counts, mut all_matched) = self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(base_binds.iter()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, Vec<u8>>(10)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
 
-        let mut category_counts: HashMap<String, usize> = HashMap::new();
-        let mut all_matched: Vec<SearchResultRecord> = Vec::new();
-        let selected_cat = req
-            .file_category
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != "all");
+            let mut category_counts: HashMap<String, usize> = HashMap::new();
+            let mut all_matched: Vec<SearchResultRecord> = Vec::new();
+            let selected_cat = req
+                .file_category
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "all");
 
-        for item in rows {
-            let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db, zstd_blob) =
-                item.map_err(|e| e.to_string())?;
+            for item in rows {
+                let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db, zstd_blob) =
+                    item.map_err(|e| e.to_string())?;
 
-            let mut match_count = 0usize;
-            let mut first_line: Option<(String, usize)> = None;
-            decode_zstd_lines_early(&zstd_blob, |_line_idx, line| {
-                for m in re.find_iter(line) {
-                    if first_line.is_none() {
-                        first_line = Some((line.to_string(), m.start()));
+                let mut match_count = 0usize;
+                let mut first_line: Option<(String, usize)> = None;
+                decode_zstd_lines_early(&zstd_blob, |_line_idx, line| {
+                    for m in re.find_iter(line) {
+                        if first_line.is_none() {
+                            first_line = Some((line.to_string(), m.start()));
+                        }
+                        match_count += 1;
+                        if match_count >= 50 {
+                            return false;
+                        }
                     }
-                    match_count += 1;
-                    if match_count >= 50 {
-                        return false;
-                    }
-                }
-                true
-            });
-            if match_count == 0 {
-                continue;
-            }
-
-            *category_counts.entry(category.clone()).or_insert(0) += 1;
-
-            if let Some(cat) = selected_cat {
-                let matches_cat = match cat {
-                    "office_pdf" => category == "office" || category == "pdf",
-                    "ebook_mindmap" => {
-                        category == "ebook" || category == "mindmap" || category == "email"
-                    }
-                    other => category == other,
-                };
-                if !matches_cat {
+                    true
+                });
+                if match_count == 0 {
                     continue;
                 }
+
+                *category_counts.entry(category.clone()).or_insert(0) += 1;
+
+                if let Some(cat) = selected_cat {
+                    let matches_cat = match cat {
+                        "office_pdf" => category == "office" || category == "pdf",
+                        "ebook_mindmap" => {
+                            category == "ebook" || category == "mindmap" || category == "email"
+                        }
+                        other => category == other,
+                    };
+                    if !matches_cat {
+                        continue;
+                    }
+                }
+
+                let (snipset, selection) = if let Some((line_txt, b_start)) = first_line {
+                    build_regex_snippet(&line_txt, &re, b_start)
+                } else {
+                    (String::new(), Vec::new())
+                };
+
+                all_matched.push(SearchResultRecord {
+                    fid: fid.to_string(),
+                    last_modify,
+                    created_at: resolve_created_at(created_at_db, &file),
+                    size: size.max(0) as u64,
+                    file,
+                    score: (match_count as f64) * 10.0,
+                    snipset,
+                    selection,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count: line_count.max(0) as usize,
+                    exact_match: true,
+                });
             }
-
-            let (snipset, selection) = if let Some((line_txt, b_start)) = first_line {
-                build_regex_snippet(&line_txt, &re, b_start)
-            } else {
-                (String::new(), Vec::new())
-            };
-
-            all_matched.push(SearchResultRecord {
-                fid: fid.to_string(),
-                last_modify,
-                created_at: resolve_created_at(created_at_db, &file),
-                size: size.max(0) as u64,
-                file,
-                score: (match_count as f64) * 10.0,
-                snipset,
-                selection,
-                name,
-                dir,
-                ext,
-                category,
-                line_count: line_count.max(0) as usize,
-                exact_match: true,
-            });
-        }
+            Ok((category_counts, all_matched))
+        })?;
 
         match req.sort_by.as_deref() {
             Some("mtime_desc") => all_matched.sort_by(|a, b| b.last_modify.cmp(&a.last_modify)),
@@ -1970,12 +2061,7 @@ impl IndexDb {
         let records = all_matched.into_iter().skip(offset).take(limit).collect();
 
         if req.record_history {
-            let now = chrono::Utc::now().timestamp_millis();
-            let _ = conn.execute(
-                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
-                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
-                params![pattern, now],
-            );
+            self.record_history_nonblocking(pattern);
         }
 
         Ok(SearchResponse {
@@ -2008,6 +2094,19 @@ impl IndexDb {
         let mut base_binds: Vec<Value> = Vec::new();
         append_metadata_filters(req, &mut base_clauses, &mut base_binds);
 
+        if !extra_terms.is_empty() {
+            let safe_query = extra_terms.join(" ");
+            if let Ok(c) = compile_anytxt_query(&safe_query) {
+                if let Some(ref fts) = c.fts_match {
+                    let idx = base_binds.len() + 1;
+                    base_clauses.push(format!(
+                        "f.fid IN (SELECT rowid FROM files_dic WHERE files_dic MATCH ?{idx})"
+                    ));
+                    base_binds.push(Value::Text(fts.clone()));
+                }
+            }
+        }
+
         let where_sql = base_clauses.join(" AND ");
         let sql = format!(
             "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at, r.txt_zstd
@@ -2015,26 +2114,6 @@ impl IndexDb {
              JOIN files_raw r ON r.fid = f.fid
              WHERE {where_sql}"
         );
-
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(base_binds.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, Vec<u8>>(10)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
 
         let folded_extra: Vec<String> = extra_terms
             .iter()
@@ -2047,87 +2126,109 @@ impl IndexDb {
             .as_deref()
             .filter(|s| !s.is_empty() && *s != "all");
 
-        let mut category_counts: HashMap<String, usize> = HashMap::new();
-        let mut all_matched: Vec<SearchResultRecord> = Vec::new();
+        let (category_counts, mut all_matched) = self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(base_binds.iter()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, Vec<u8>>(10)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
 
-        for item in rows {
-            let (
-                fid,
-                last_modify,
-                size,
-                file,
-                name,
-                dir,
-                ext,
-                category,
-                line_count,
-                created_at_db,
-                zstd_blob,
-            ) = item.map_err(|e| e.to_string())?;
+            let mut category_counts: HashMap<String, usize> = HashMap::new();
+            let mut all_matched: Vec<SearchResultRecord> = Vec::new();
 
-            let txt = decompress_zstd(&zstd_blob);
-            if !folded_extra.is_empty() {
-                let folded_doc = normalize_turkish_fold(&format!("{name}\n{txt}"));
-                if !folded_extra.iter().all(|et| folded_doc.contains(et)) {
+            for item in rows {
+                let (
+                    fid,
+                    last_modify,
+                    size,
+                    file,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count,
+                    created_at_db,
+                    zstd_blob,
+                ) = item.map_err(|e| e.to_string())?;
+
+                let txt = decompress_zstd(&zstd_blob);
+                if !folded_extra.is_empty() {
+                    let folded_doc = normalize_turkish_fold(&format!("{name}\n{txt}"));
+                    if !folded_extra.iter().all(|et| folded_doc.contains(et)) {
+                        continue;
+                    }
+                }
+
+                let mut match_count = 0usize;
+                let mut first_line: Option<(String, usize, usize)> = None;
+                for line in txt.lines() {
+                    let hits = find_smart_matches_in_line(line, kind);
+                    if !hits.is_empty() {
+                        if first_line.is_none() {
+                            first_line = Some((line.to_string(), hits[0].0, hits[0].1));
+                        }
+                        match_count += hits.len();
+                        if match_count >= 50 {
+                            break;
+                        }
+                    }
+                }
+                if match_count == 0 {
                     continue;
                 }
-            }
 
-            let mut match_count = 0usize;
-            let mut first_line: Option<(String, usize, usize)> = None;
-            for line in txt.lines() {
-                let hits = find_smart_matches_in_line(line, kind);
-                if !hits.is_empty() {
-                    if first_line.is_none() {
-                        first_line = Some((line.to_string(), hits[0].0, hits[0].1));
-                    }
-                    match_count += hits.len();
-                    if match_count >= 50 {
-                        break;
+                *category_counts.entry(category.clone()).or_insert(0) += 1;
+                if let Some(cat) = selected_cat {
+                    let matches_cat = match cat {
+                        "office_pdf" => category == "office" || category == "pdf",
+                        "ebook_mindmap" => {
+                            category == "ebook" || category == "mindmap" || category == "email"
+                        }
+                        other => category == other,
+                    };
+                    if !matches_cat {
+                        continue;
                     }
                 }
-            }
-            if match_count == 0 {
-                continue;
-            }
 
-            *category_counts.entry(category.clone()).or_insert(0) += 1;
-            if let Some(cat) = selected_cat {
-                let matches_cat = match cat {
-                    "office_pdf" => category == "office" || category == "pdf",
-                    "ebook_mindmap" => {
-                        category == "ebook" || category == "mindmap" || category == "email"
-                    }
-                    other => category == other,
+                let (snipset, selection) = if let Some((line_txt, b_start, b_end)) = first_line {
+                    build_smart_snippet(&line_txt, kind, b_start, b_end)
+                } else {
+                    (String::new(), Vec::new())
                 };
-                if !matches_cat {
-                    continue;
-                }
+
+                all_matched.push(SearchResultRecord {
+                    fid: fid.to_string(),
+                    last_modify,
+                    created_at: resolve_created_at(created_at_db, &file),
+                    size: size.max(0) as u64,
+                    file,
+                    score: (match_count as f64) * 15.0,
+                    snipset,
+                    selection,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count: line_count.max(0) as usize,
+                    exact_match: true,
+                });
             }
-
-            let (snipset, selection) = if let Some((line_txt, b_start, b_end)) = first_line {
-                build_smart_snippet(&line_txt, kind, b_start, b_end)
-            } else {
-                (String::new(), Vec::new())
-            };
-
-            all_matched.push(SearchResultRecord {
-                fid: fid.to_string(),
-                last_modify,
-                created_at: resolve_created_at(created_at_db, &file),
-                size: size.max(0) as u64,
-                file,
-                score: (match_count as f64) * 15.0,
-                snipset,
-                selection,
-                name,
-                dir,
-                ext,
-                category,
-                line_count: line_count.max(0) as usize,
-                exact_match: true,
-            });
-        }
+            Ok((category_counts, all_matched))
+        })?;
 
         match req.sort_by.as_deref() {
             Some("mtime_desc") => all_matched.sort_by(|a, b| b.last_modify.cmp(&a.last_modify)),
@@ -2158,12 +2259,7 @@ impl IndexDb {
         let records = all_matched.into_iter().skip(offset).take(limit).collect();
 
         if req.record_history {
-            let now = chrono::Utc::now().timestamp_millis();
-            let _ = conn.execute(
-                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
-                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
-                params![req.query.trim(), now],
-            );
+            self.record_history_nonblocking(&req.query);
         }
 
         let mut terms = vec![kind.token().to_string()];
@@ -2194,8 +2290,7 @@ impl IndexDb {
             .parse()
             .map_err(|_| format!("Geçersiz fid: {fid_str}"))?;
 
-        let (file, zstd_blob): (String, Vec<u8>) = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let (file, zstd_blob): (String, Vec<u8>) = self.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT f.path, r.txt_zstd
                  FROM files f
@@ -2204,8 +2299,8 @@ impl IndexDb {
                 params![fid],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|e| format!("Belge bulunamadı (fid={fid}): {e}"))?
-        };
+            .map_err(|e| format!("Belge bulunamadı (fid={fid}): {e}"))
+        })?;
 
         let (hits, total_hits) = if !use_regex {
             if let Some((kind, _)) = parse_smart_query(query) {
@@ -2249,8 +2344,7 @@ impl IndexDb {
             String,
             i64,
             Vec<u8>,
-        ) = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        ) = self.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT f.path, f.last_modify, f.size, f.ext, f.encoding, f.line_count, r.txt_zstd
                  FROM files f
@@ -2269,8 +2363,8 @@ impl IndexDb {
                     ))
                 },
             )
-            .map_err(|e| format!("Belge bulunamadı (fid={fid}): {e}"))?
-        };
+            .map_err(|e| format!("Belge bulunamadı (fid={fid}): {e}"))
+        })?;
 
         let mut text = String::new();
         let mut char_acc = 0usize;
