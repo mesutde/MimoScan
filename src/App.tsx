@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   BarChart3,
+  ChevronDown,
   Clock,
   Copy,
   Database,
@@ -126,6 +128,7 @@ export function App() {
   const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
   const [showSyntaxHelp, setShowSyntaxHelp] = useState(false);
   const [showSavePopover, setShowSavePopover] = useState(false);
   const [saveNameInput, setSaveNameInput] = useState("");
@@ -662,7 +665,7 @@ export function App() {
     searchResp !== null && records.length < searchResp.totalHits;
   const allSelected =
     records.length > 0 && records.every((r) => selectedFidSet.has(r.fid));
-  const versionStr = status?.version || "0.4.0";
+  const versionStr = status?.version || "0.5.0";
 
   return (
     <div className="app-shell">
@@ -683,7 +686,20 @@ export function App() {
 
         <div className="search-wrap">
           <div className="search-box">
-            <Search size={16} className="search-icon" />
+            <button
+              type="button"
+              className={`search-icon-btn ${showPresets ? "active" : ""}`}
+              onClick={() => {
+                setShowPresets((v) => !v);
+                setShowHistory(false);
+                setShowSyntaxHelp(false);
+                setShowSavePopover(false);
+              }}
+              title={t.smartPresetsTitle}
+            >
+              <Search size={15} />
+              <ChevronDown size={11} />
+            </button>
             <input
               ref={searchInputRef}
               type="text"
@@ -692,11 +708,14 @@ export function App() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   setShowHistory(false);
+                  setShowPresets(false);
                   executeSearch(query, {
                     offset: 0,
                     append: false,
                     recordHistory: true,
                   });
+                } else if (e.key === "Escape") {
+                  setShowPresets(false);
                 }
               }}
               placeholder={useRegex ? t.regexPlaceholder : t.searchPlaceholder}
@@ -734,6 +753,7 @@ export function App() {
                 if (!query.trim()) return;
                 setSaveNameInput(query.trim().slice(0, 36));
                 setShowSavePopover((v) => !v);
+                setShowPresets(false);
                 setShowHistory(false);
                 setShowSyntaxHelp(false);
               }}
@@ -746,6 +766,7 @@ export function App() {
               className={`icon-clear ${showHistory ? "active" : ""}`}
               onClick={() => {
                 setShowHistory((v) => !v);
+                setShowPresets(false);
                 setShowSyntaxHelp(false);
                 setShowSavePopover(false);
               }}
@@ -757,6 +778,7 @@ export function App() {
               className={`icon-clear ${showSyntaxHelp ? "active" : ""}`}
               onClick={() => {
                 setShowSyntaxHelp((v) => !v);
+                setShowPresets(false);
                 setShowHistory(false);
                 setShowSavePopover(false);
               }}
@@ -765,6 +787,40 @@ export function App() {
               <HelpCircle size={14} />
             </button>
           </div>
+
+          {showPresets && (
+            <div className="dropdown-panel presets-panel">
+              <div className="dropdown-header">
+                <span>{t.smartPresetsTitle}</span>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => setShowPresets(false)}
+                >
+                  {t.close}
+                </button>
+              </div>
+              <div className="presets-hint">{t.smartPresetsHint}</div>
+              {t.smartPresets.map((p) => (
+                <button
+                  key={p.token}
+                  type="button"
+                  className="dropdown-item preset-item"
+                  onClick={() => {
+                    setUseRegex(false);
+                    setNameOnly(false);
+                    setQuery(p.token);
+                    setShowPresets(false);
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <code className="preset-token">{p.token}</code>
+                  <span className="preset-label">{p.label}</span>
+                  <span className="preset-example">{p.example}</span>
+                </button>
+              ))}
+            </div>
+          )}
 
           {showSavePopover && (
             <form
@@ -1323,7 +1379,14 @@ export function App() {
                           {rec.dir}
                         </td>
                         <td className="td-date">
-                          {formatDate(rec.lastModify, lang)}
+                          <span className="td-date-pill">
+                            {formatDate(rec.lastModify, lang)}
+                          </span>
+                          {Boolean(rec.createdAt) && (
+                            <div className="td-created-sub">
+                              {t.createdAtLabel} {formatDate(rec.createdAt!, lang)}
+                            </div>
+                          )}
                         </td>
                         <td className="td-size">{formatBytes(rec.size)}</td>
                         <td className="td-score">{rec.score.toFixed(1)}</td>
@@ -1392,9 +1455,20 @@ export function App() {
                           {rec.score.toFixed(1)}
                         </span>
                         <span>{formatBytes(rec.size)}</span>
-                        <span title={t.thDate}>
-                          {t.lastModifiedLabel} {formatDate(rec.lastModify, lang)}
-                        </span>
+                        <div className="date-stack">
+                          <span className="date-pill" title={t.thDate}>
+                            <Clock size={11} />
+                            <span>
+                              {t.lastModifiedLabel}{" "}
+                              <strong>{formatDate(rec.lastModify, lang)}</strong>
+                            </span>
+                          </span>
+                          {Boolean(rec.createdAt) && (
+                            <span className="created-date-line">
+                              {t.createdAtLabel} {formatDate(rec.createdAt!, lang)}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -1475,7 +1549,21 @@ export function App() {
         <div className="bottom-dedication-bar">
           <div className="bottom-dedication-content">
             <Heart size={13} className="heart-icon" />
-            <span>{t.dedicationHtml}</span>
+            <span>
+              {t.dedicationBefore}
+              <a
+                href="https://github.com/mesutde/MimoScan"
+                className="dedication-link"
+                title="https://github.com/mesutde/MimoScan"
+                onClick={(e) => {
+                  e.preventDefault();
+                  openUrl("https://github.com/mesutde/MimoScan").catch(() => {});
+                }}
+              >
+                {t.dedicationLinkText}
+              </a>
+              {t.dedicationAfter}
+            </span>
           </div>
           <button
             className="icon-clear"
@@ -1578,11 +1666,14 @@ export function App() {
           httpApiRunning={status?.httpApiRunning ?? false}
           httpApiUrl={status?.httpApiUrl ?? ""}
           httpLanUrl={status?.httpLanUrl ?? ""}
+          detectedLanIp={status?.detectedLanIp ?? ""}
           availableOcrEngines={status?.availableOcrEngines ?? []}
           t={t}
           onSaveSettings={async (next) => {
             await api.updateSettings(next);
-            refreshMetadata();
+            setSettings(next);
+            await refreshMetadata();
+            showToast(t.settingsSavedToast);
           }}
         />
       )}

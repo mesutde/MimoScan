@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Archive,
@@ -22,9 +22,10 @@ interface SettingsModalProps {
   httpApiRunning: boolean;
   httpApiUrl: string;
   httpLanUrl: string;
+  detectedLanIp?: string;
   availableOcrEngines: OcrEngineInfo[];
   t: TDict;
-  onSaveSettings: (settings: AppSettings) => void;
+  onSaveSettings: (settings: AppSettings) => Promise<void> | void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -34,6 +35,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   httpApiRunning,
   httpApiUrl,
   httpLanUrl,
+  detectedLanIp = "",
   availableOcrEngines,
   t,
   onSaveSettings,
@@ -46,17 +48,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.excludedExts.join(", ")
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   React.useEffect(() => {
-    setDraftSettings(settings);
-    setExcludedDirsText(settings.excludedDirs.join(", "));
-    setExcludedExtsText(settings.excludedExts.join(", "));
+    if (open && !wasOpenRef.current) {
+      setDraftSettings(settings);
+      setExcludedDirsText(settings.excludedDirs.join(", "));
+      setExcludedExtsText(settings.excludedExts.join(", "));
+      setSaveError(null);
+    }
+    wasOpenRef.current = open;
   }, [settings, open]);
 
   if (!open) return null;
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaving(true);
+    setSaveError(null);
     const dirs = excludedDirsText
       .split(",")
       .map((s) => s.trim())
@@ -65,12 +76,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .split(",")
       .map((s) => s.trim().replace(/^\./, ""))
       .filter(Boolean);
-    onSaveSettings({
-      ...draftSettings,
-      excludedDirs: dirs,
-      excludedExts: exts,
-    });
-    onClose();
+    try {
+      await onSaveSettings({
+        ...draftSettings,
+        excludedDirs: dirs,
+        excludedExts: exts,
+      });
+      onClose();
+    } catch (err) {
+      setSaveError(String(err));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const copyText = async (key: string, val: string) => {
@@ -83,8 +100,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const activeLocalUrl =
-    httpApiUrl || `http://127.0.0.1:${draftSettings.httpApiPort}`;
+  const portNum = draftSettings.httpApiPort || 19780;
+  const activeLocalUrl = `http://127.0.0.1:${portNum}`;
+  const previewLanUrl = draftSettings.httpBindAll
+    ? detectedLanIp
+      ? `http://${detectedLanIp}:${portNum}`
+      : httpLanUrl
+    : "";
+  const isLiveNow =
+    httpApiRunning &&
+    settings.httpApiEnabled &&
+    draftSettings.httpApiEnabled &&
+    portNum === settings.httpApiPort;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -328,44 +355,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
 
-            <div className="web-urls-box">
-              <div className="inline-controls-row">
-                <span className="muted-text">{t.webLocalUrlLabel}</span>
-                <code>{activeLocalUrl}</code>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => copyText("local", activeLocalUrl)}
-                >
-                  <Copy size={12} />{" "}
-                  {copiedKey === "local" ? t.copiedBtn : t.copyUrlBtn}
-                </button>
-                {httpApiRunning && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => openUrl(activeLocalUrl).catch(() => {})}
-                  >
-                    <ExternalLink size={12} /> {t.openWebBtn}
-                  </button>
-                )}
-              </div>
-              {httpLanUrl && (
+            {draftSettings.httpApiEnabled && (
+              <div className="web-urls-box web-urls-box-active">
                 <div className="inline-controls-row">
-                  <span className="muted-text">{t.webLanUrlLabel}</span>
-                  <code>{httpLanUrl}</code>
+                  <span
+                    className={`status-pill ${
+                      isLiveNow ? "status-indexed" : "status-pending"
+                    }`}
+                  >
+                    {isLiveNow ? t.webStatusActive : t.webStatusPending}
+                  </span>
+                </div>
+                <div className="inline-controls-row">
+                  <span className="muted-text">{t.webLocalUrlLabel}</span>
+                  <code>{httpApiRunning && isLiveNow && httpApiUrl ? httpApiUrl : activeLocalUrl}</code>
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => copyText("lan", httpLanUrl)}
+                    onClick={() =>
+                      copyText(
+                        "local",
+                        httpApiRunning && isLiveNow && httpApiUrl ? httpApiUrl : activeLocalUrl
+                      )
+                    }
                   >
                     <Copy size={12} />{" "}
-                    {copiedKey === "lan" ? t.copiedBtn : t.copyUrlBtn}
+                    {copiedKey === "local" ? t.copiedBtn : t.copyUrlBtn}
                   </button>
+                  {isLiveNow && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        openUrl(httpApiUrl || activeLocalUrl).catch(() => {})
+                      }
+                    >
+                      <ExternalLink size={12} /> {t.openWebBtn}
+                    </button>
+                  )}
                 </div>
-              )}
-              <div className="web-remote-tip">{t.webRemoteTip}</div>
-            </div>
+                {draftSettings.httpBindAll ? (
+                  previewLanUrl && (
+                    <div className="inline-controls-row">
+                      <span className="muted-text">{t.webLanUrlLabel}</span>
+                      <code>{previewLanUrl}</code>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => copyText("lan", previewLanUrl)}
+                      >
+                        <Copy size={12} />{" "}
+                        {copiedKey === "lan" ? t.copiedBtn : t.copyUrlBtn}
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <div className="web-remote-tip">{t.webLanHintOff}</div>
+                )}
+                <div className="web-remote-tip">{t.webRemoteTip}</div>
+              </div>
+            )}
           </div>
 
           <div className="settings-group-card">
@@ -470,11 +519,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
+          {saveError && <div className="error-banner">{saveError}</div>}
+
           <div className="modal-footer">
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" disabled={saving} onClick={onClose}>
               {t.cancel}
             </button>
-            <button type="submit" className="btn btn-primary">
+            <button type="submit" className="btn btn-primary" disabled={saving}>
               {t.saveSettings}
             </button>
           </div>

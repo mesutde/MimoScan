@@ -14,6 +14,8 @@ pub struct SelectionSpan {
 pub struct SearchResultRecord {
     pub fid: String,
     pub last_modify: i64,
+    #[serde(default)]
+    pub created_at: i64,
     pub size: u64,
     pub file: String,
     pub score: f64,
@@ -214,6 +216,8 @@ pub struct EngineStatus {
     pub http_api_running: bool,
     pub http_api_url: String,
     pub http_lan_url: String,
+    #[serde(default)]
+    pub detected_lan_ip: String,
     pub available_ocr_engines: Vec<OcrEngineInfo>,
     pub progress: IndexProgressEvent,
 }

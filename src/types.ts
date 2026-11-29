@@ -7,6 +7,7 @@ export interface SelectionSpan {
 export interface SearchResultRecord {
   fid: string;
   lastModify: number;
+  createdAt?: number;
   size: number;
   file: string;
   score: number;
@@ -161,6 +162,7 @@ export interface EngineStatus {
   httpApiRunning: boolean;
   httpApiUrl: string;
   httpLanUrl: string;
+  detectedLanIp?: string;
   availableOcrEngines: OcrEngineInfo[];
   progress: IndexProgressEvent;
 }

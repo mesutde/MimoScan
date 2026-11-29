@@ -15,7 +15,7 @@ export function detectDefaultLang(): Lang {
 
 export const TRANSLATIONS = {
   tr: {
-    appTitle: "MimoScan v0.4.0 — Yerel Tam Metin Arama",
+    appTitle: "MimoScan v0.5.0 — Yerel Tam Metin Arama",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Motoru",
     searchPlaceholder:
       'Ara (Ctrl+K)... örn: mesut,, demirci veya name:rehber "ifade"',
@@ -137,13 +137,17 @@ export const TRANSLATIONS = {
     watchOn: "Canlı İzleme: Aktif",
     watchOff: "Canlı İzleme: Kapalı",
     apiOn: "Web / HTTP: Açık",
-    dedicationHtml:
-      "Bu yazılım, Kamuran Hanım'ın belgelerine ve arşivine kolayca ulaşabilmesi için gönülden gelen bir istek ve faydalı olabilme düşüncesiyle geliştirilmiştir.\nHerkesin ücretsiz kullanımına sunulan bu çalışmanın hayırlı işlere vesile olmasını dileriz. Allah kendisine sağlık, afiyet ve huzur versin. Dualarınızı eksik etmeyin.",
+    dedicationBefore:
+      "Bazen küçük bir katkının, bir başkasının hayatında büyük kolaylıklar sağlayabileceğine inanıyorum. Bu düşünceyle, Kamuran Hanım'ın belgelerine ve arşivine daha kolay ulaşabilmesine yardımcı olmak amacıyla bu yazılımı geliştirdim. Tamamen ücretsiz ve ",
+    dedicationLinkText: "açık kaynaklı",
+    dedicationAfter:
+      " olarak herkesin kullanımına sunduğum bu çalışmanın güzel ve hayırlı işlere vesile olmasını temenni ediyorum. Allah kendisine sağlık, afiyet, huzur ve hayırlı ömürler nasip etsin. Dualarınızı eksik etmeyin.",
     // Table columns
     thName: "Dosya Adı",
     thExt: "Tür",
     thDir: "Klasör",
     thDate: "Son Güncelleme",
+    createdAtLabel: "Oluşturma:",
     thSize: "Boyut",
     thScore: "Skor",
     // Preview
@@ -235,6 +239,25 @@ export const TRANSLATIONS = {
     excludedExtsLabel: "Hariç Tutulan Uzantılar (virgülle ayırın)",
     cancel: "İptal",
     saveSettings: "Ayarları Kaydet",
+    smartPresetsTitle: "Akıllı Kısayol Aramaları (Desen & Algoritmalı Doğrulama)",
+    smartPresetsHint: "Bir kısayola tıklayın veya arama kutusuna örn. '@tc ahmet' yazın:",
+    smartPresets: [
+      { token: "@tc", label: "T.C. Kimlik No (11 Hane Algoritmalı)", example: "10000000146" },
+      { token: "@tel", label: "Telefon Numaraları (5xx / 05xx / +90)", example: "+90 507 908 21 45" },
+      { token: "@mail", label: "E-Posta Adresleri (Mail)", example: "ad@alan.com" },
+      { token: "@iban", label: "IBAN (TR26 Mod-97 Doğrulamalı)", example: "TR33 0006 ..." },
+      { token: "@vkn", label: "Vergi Kimlik No (10 Hane VKN)", example: "0123456789" },
+      { token: "@tarih", label: "Tarihler (GG.AA.YYYY / YYYY-AA-GG)", example: "29.11.2026" },
+      { token: "@url", label: "Web Bağlantıları (HTTP / HTTPS)", example: "https://..." },
+      { token: "@tutar", label: "Para Tutarları (TL / USD / EUR)", example: "12.500 TL" },
+      { token: "@plaka", label: "Araç Plakaları (TR İl Kodlu)", example: "34 ABC 123" },
+      { token: "@ip", label: "IPv4 Ağ Adresleri", example: "192.168.1.1" },
+    ],
+    settingsSavedToast: "Ayarlar kaydedildi ve uygulandı.",
+    webStatusActive: "Sunucu Çalışıyor",
+    webStatusPending: "Kaydedince Bu Adreste Başlayacak",
+    webLanHintOff:
+      "Diğer cihazların erişebilmesi için yukarıdaki '0.0.0.0' kutucuğunu işaretleyin.",
     // Stats modal
     statsTitle: "İndeks İstatistikleri ve Dosya Durum Raporu",
     resyncBtn: "Yeniden Eşitle",
@@ -282,7 +305,7 @@ export const TRANSLATIONS = {
     colDetail: "Dosya / Detay",
   },
   en: {
-    appTitle: "MimoScan v0.4.0 — Local Full-Text Search",
+    appTitle: "MimoScan v0.5.0 — Local Full-Text Search",
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Engine",
     searchPlaceholder:
       'Search (Ctrl+K)... e.g. mesut,, demirci or name:contacts "phrase"',
@@ -403,13 +426,17 @@ export const TRANSLATIONS = {
     watchOn: "Live Watch: Active",
     watchOff: "Live Watch: Off",
     apiOn: "Web / HTTP: On",
-    dedicationHtml:
-      "This software was created with sincere dedication and a wish to be genuinely helpful so Kamuran Hanım can easily reach her documents and archives.\nOffered free for everyone's benefit — may it serve good causes, and may God grant her health, well-being, and peace.",
+    dedicationBefore:
+      "I believe that sometimes even a small contribution can bring great ease to someone else's life. With this thought, I developed this software to help Kamuran Hanım reach her documents and archives more easily. Offered completely free and ",
+    dedicationLinkText: "open-source",
+    dedicationAfter:
+      " for everyone's benefit — may this work serve good and meaningful causes. May God grant her health, well-being, peace, and a blessed life.",
     // Table columns
     thName: "Name",
     thExt: "Type",
     thDir: "Folder",
     thDate: "Last Modified",
+    createdAtLabel: "Created:",
     thSize: "Size",
     thScore: "Score",
     // Preview
@@ -501,6 +528,25 @@ export const TRANSLATIONS = {
     excludedExtsLabel: "Excluded Extensions (comma-separated)",
     cancel: "Cancel",
     saveSettings: "Save Settings",
+    smartPresetsTitle: "Quick Smart Pattern Search (Validated Formats)",
+    smartPresetsHint: "Click a shortcut or type e.g. '@tc john' to combine with keywords:",
+    smartPresets: [
+      { token: "@tc", label: "Turkish ID (T.C. Checksum Validated)", example: "10000000146" },
+      { token: "@tel", label: "Phone Numbers (+90 / 05xx / 5xx)", example: "+90 507 908 21 45" },
+      { token: "@mail", label: "Email Addresses", example: "name@domain.com" },
+      { token: "@iban", label: "IBAN (TR26 Mod-97 Validated)", example: "TR33 0006 ..." },
+      { token: "@vkn", label: "Turkish Tax ID (10-digit VKN)", example: "0123456789" },
+      { token: "@tarih", label: "Dates (DD.MM.YYYY / YYYY-MM-DD)", example: "29.11.2026" },
+      { token: "@url", label: "Web URLs (HTTP / HTTPS)", example: "https://..." },
+      { token: "@tutar", label: "Currency Amounts (TL / USD / EUR)", example: "12,500 TL" },
+      { token: "@plaka", label: "Turkish License Plates", example: "34 ABC 123" },
+      { token: "@ip", label: "IPv4 Addresses", example: "192.168.1.1" },
+    ],
+    settingsSavedToast: "Settings saved and applied.",
+    webStatusActive: "Server Running",
+    webStatusPending: "Will Start at This Address on Save",
+    webLanHintOff:
+      "Check '0.0.0.0' above if you want other devices on your network to access it.",
     // Stats modal
     statsTitle: "Index Statistics & File Status Report",
     resyncBtn: "Re-sync",

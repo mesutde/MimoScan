@@ -93,6 +93,7 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let (http_api_running, http_api_url, http_lan_url) = state.http_api.is_running();
+    let detected_lan_ip = anytext_engine::http_api::local_lan_ip().unwrap_or_default();
 
     Ok(EngineStatus {
         started: true,
@@ -109,6 +110,7 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         http_api_running,
         http_api_url,
         http_lan_url,
+        detected_lan_ip,
         available_ocr_engines: detect_ocr_engines(),
         progress: state.indexer.progress_snapshot(),
     })
@@ -413,13 +415,6 @@ pub fn export_hashes_csv(path: String, paths: Vec<String>) -> Result<usize, Stri
     Ok(count)
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn is_code_like_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
@@ -427,6 +422,27 @@ fn is_code_like_ext(ext: &str) -> bool {
             | "sql" | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" | "sh"
             | "ps1" | "csv" | "tsv"
     )
+}
+
+fn compact_doc_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut blank_run = 0usize;
+    for raw_line in s.replace('\r', "").lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed_end);
+        }
+    }
+    out.trim().to_string()
 }
 
 #[tauri::command]
@@ -460,6 +476,7 @@ pub fn merge_files_to_markdown_and_pdf(
         size: u64,
         encoding: String,
         text: String,
+        original_pdf_bytes: Option<Vec<u8>>,
     }
 
     let mut sections: Vec<MergedDoc> = Vec::new();
@@ -481,6 +498,82 @@ pub fn merge_files_to_markdown_and_pdf(
             .unwrap_or_default();
         let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
 
+        if ext == "pdf" {
+            let direct = extract_text_with_reason(
+                p,
+                500 * 1024 * 1024,
+                false,
+                false,
+                &settings.ocr_engine,
+            );
+            let mut handled_pdf = false;
+            if let ExtractionOutcome::Extracted(doc) = direct {
+                let compacted = compact_doc_text(&doc.text);
+                if !compacted.is_empty() {
+                    let orig_bytes = std::fs::read(p).ok();
+                    sections.push(MergedDoc {
+                        idx: sections.len() + 1,
+                        name: name.clone(),
+                        path: raw.clone(),
+                        ext: ext.clone(),
+                        size,
+                        encoding: doc.encoding,
+                        text: compacted,
+                        original_pdf_bytes: orig_bytes,
+                    });
+                    handled_pdf = true;
+                }
+            }
+            if !handled_pdf {
+                // Scanned or image-only PDF: force OCR pass
+                match extract_text_with_reason(
+                    p,
+                    500 * 1024 * 1024,
+                    false,
+                    true,
+                    &settings.ocr_engine,
+                ) {
+                    ExtractionOutcome::Extracted(ocr_doc) => {
+                        let compacted = compact_doc_text(&ocr_doc.text);
+                        if !compacted.is_empty() {
+                            sections.push(MergedDoc {
+                                idx: sections.len() + 1,
+                                name,
+                                path: raw,
+                                ext,
+                                size,
+                                encoding: ocr_doc.encoding,
+                                text: compacted,
+                                original_pdf_bytes: None,
+                            });
+                            continue;
+                        }
+                    }
+                    ExtractionOutcome::Skipped(reason) | ExtractionOutcome::Error(reason) => {
+                        if pdf_path.is_some() && md_path.is_none() {
+                            if let Ok(orig_bytes) = std::fs::read(p) {
+                                sections.push(MergedDoc {
+                                    idx: sections.len() + 1,
+                                    name,
+                                    path: raw,
+                                    ext,
+                                    size,
+                                    encoding: format!("Orijinal PDF ({reason})"),
+                                    text: String::new(),
+                                    original_pdf_bytes: Some(orig_bytes),
+                                });
+                                continue;
+                            }
+                        }
+                        skipped_files.push(format!("{name} ({reason})"));
+                        continue;
+                    }
+                }
+                skipped_files.push(format!("{name} (PDF metni çıkarılamadı)"));
+            }
+            continue;
+        }
+
         match extract_text_with_reason(
             p,
             500 * 1024 * 1024,
@@ -496,7 +589,8 @@ pub fn merge_files_to_markdown_and_pdf(
                     ext,
                     size,
                     encoding: doc.encoding,
-                    text: doc.text,
+                    text: compact_doc_text(&doc.text),
+                    original_pdf_bytes: None,
                 });
             }
             ExtractionOutcome::Skipped(reason) | ExtractionOutcome::Error(reason) => {
@@ -504,7 +598,8 @@ pub fn merge_files_to_markdown_and_pdf(
                 if size <= 10 * 1024 * 1024 {
                     if let Ok(bytes) = std::fs::read(p) {
                         if let Ok(txt) = std::str::from_utf8(&bytes) {
-                            if !txt.trim().is_empty() {
+                            let compacted = compact_doc_text(txt);
+                            if !compacted.is_empty() {
                                 sections.push(MergedDoc {
                                     idx: sections.len() + 1,
                                     name,
@@ -512,7 +607,8 @@ pub fn merge_files_to_markdown_and_pdf(
                                     ext,
                                     size,
                                     encoding: "UTF-8".to_string(),
-                                    text: txt.trim().to_string(),
+                                    text: compacted,
+                                    original_pdf_bytes: None,
                                 });
                                 continue;
                             }
@@ -535,13 +631,16 @@ pub fn merge_files_to_markdown_and_pdf(
             sections.len()
         );
         for s in &sections {
-            md.push_str(&format!("{}. [{}](#doc-{})\n", s.idx, s.name, s.idx));
+            md.push_str(&format!("{}. **{}**\n", s.idx, s.name));
         }
         md.push_str("\n---\n\n");
         for s in &sections {
+            if s.text.is_empty() {
+                continue;
+            }
             md.push_str(&format!(
-                "## <a id=\"doc-{}\"></a>{}. {}\n\n- **Yol:** `{}`\n- **Boyut:** {} bayt | **Kodlama:** {}\n\n",
-                s.idx, s.idx, s.name, s.path, s.size, s.encoding
+                "## {}. {}\n\n- **Yol:** `{}`\n- **Boyut:** {} bayt | **Kodlama:** {}\n\n",
+                s.idx, s.name, s.path, s.size, s.encoding
             ));
             if is_code_like_ext(&s.ext) {
                 md.push_str(&format!("```{}\n{}\n```\n\n---\n\n", s.ext, s.text));
@@ -555,96 +654,37 @@ pub fn merge_files_to_markdown_and_pdf(
 
     if let Some(ref pp) = pdf_path {
         let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let mut html = format!(
-            r#"<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>{}</title>
-<style>
-  @page {{ size: A4; margin: 18mm 16mm; }}
-  body {{ font-family: "Segoe UI", Arial, sans-serif; color: #111827; font-size: 11pt; line-height: 1.5; }}
-  h1 {{ font-size: 18pt; color: #1d4ed8; margin-bottom: 4px; }}
-  .meta {{ color: #4b5563; font-size: 9.5pt; margin-bottom: 14px; }}
-  .toc {{ background: #f3f4f6; border-radius: 6px; padding: 10px 14px; margin-bottom: 18px; }}
-  .doc-section {{ page-break-before: always; }}
-  .doc-header {{ border-bottom: 2px solid #2563eb; padding-bottom: 6px; margin-bottom: 10px; }}
-  .doc-header h2 {{ font-size: 13pt; margin: 0 0 3px 0; color: #0f172a; }}
-  .doc-path {{ font-size: 8.5pt; color: #64748b; word-break: break-all; }}
-  pre {{ white-space: pre-wrap; word-break: break-word; font-family: "Consolas", "Segoe UI", monospace; font-size: 9.5pt; background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #e2e8f0; }}
-  .prose {{ white-space: pre-wrap; word-break: break-word; }}
-</style></head><body>
-<h1>{}</h1>
-<div class="meta">Oluşturulma: {} • Toplam Belge: {}</div>
-<div class="toc"><strong>İçindekiler</strong><ol>"#,
-            html_escape(&title),
-            html_escape(&title),
-            now_str,
-            sections.len()
-        );
-        for s in &sections {
-            html.push_str(&format!("<li>{}</li>", html_escape(&s.name)));
-        }
-        html.push_str("</ol></div>");
-        for s in &sections {
-            html.push_str(&format!(
-                "<section class=\"doc-section\"><div class=\"doc-header\"><h2>{}. {}</h2><div class=\"doc-path\">{} • {} bayt • {}</div></div>",
-                s.idx,
-                html_escape(&s.name),
-                html_escape(&s.path),
-                s.size,
-                html_escape(&s.encoding)
-            ));
-            if is_code_like_ext(&s.ext) {
-                html.push_str(&format!("<pre>{}</pre></section>", html_escape(&s.text)));
-            } else {
-                html.push_str(&format!(
-                    "<div class=\"prose\">{}</div></section>",
-                    html_escape(&s.text)
-                ));
-            }
-        }
-        html.push_str("</body></html>");
-
-        let tmp_html = std::env::temp_dir().join(format!(
-            "mimoscan_merge_{}_{}.html",
-            std::process::id(),
-            chrono::Utc::now().timestamp_millis()
-        ));
-        std::fs::write(&tmp_html, html).map_err(|e| format!("Geçici HTML yazılamadı: {e}"))?;
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let edge = [
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            ]
-            .into_iter()
-            .find(|c| Path::new(c).exists());
-
-            if let Some(edge_exe) = edge {
-                let html_url = format!(
-                    "file:///{}",
-                    tmp_html.to_string_lossy().replace('\\', "/")
-                );
-                let out = std::process::Command::new(edge_exe)
-                    .args([
-                        "--headless=new",
-                        "--disable-gpu",
-                        "--no-pdf-header-footer",
-                        &format!("--print-to-pdf={pp}"),
-                        &html_url,
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map_err(|e| format!("PDF oluşturulamadı: {e}"))?;
-                let _ = std::fs::remove_file(&tmp_html);
-                if !out.status.success() || !Path::new(pp).exists() {
-                    return Err("Edge headless PDF çıktısı oluşturamadı.".to_string());
+        let pdf_entries: Vec<anytext_engine::pdf_gen::MergePdfEntry<'_>> = sections
+            .iter()
+            .map(|s| {
+                if let Some(ref orig_bytes) = s.original_pdf_bytes {
+                    anytext_engine::pdf_gen::MergePdfEntry::OriginalPdf {
+                        idx: s.idx,
+                        name: &s.name,
+                        bytes: orig_bytes.clone(),
+                    }
+                } else {
+                    anytext_engine::pdf_gen::MergePdfEntry::Generated(
+                        anytext_engine::pdf_gen::PdfSection {
+                            idx: s.idx,
+                            name: &s.name,
+                            path: &s.path,
+                            ext: &s.ext,
+                            size: s.size,
+                            encoding: &s.encoding,
+                            is_code: is_code_like_ext(&s.ext),
+                            text: &s.text,
+                        },
+                    )
                 }
-            } else {
-                let _ = std::fs::remove_file(&tmp_html);
-                return Err("PDF oluşturmak için sistemde Microsoft Edge bulunamadı.".to_string());
-            }
-        }
+            })
+            .collect();
+        let pdf_bytes = anytext_engine::pdf_gen::merge_pdf_entries(
+            &title,
+            &now_str,
+            &pdf_entries,
+        )?;
+        std::fs::write(pp, pdf_bytes).map_err(|e| format!("PDF dosyası yazılamadı: {e}"))?;
     }
 
     Ok(MergeExportResult {
@@ -756,7 +796,7 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $sc = $sh.CreateShortcut($lnk); \
              $sc.TargetPath = '{exe_esc}'; \
              $sc.WorkingDirectory = '{dir_esc}'; \
-             $sc.Description = 'MimoScan v0.4.0 Local Full-Text Search'; \
+             $sc.Description = 'MimoScan v0.5.0 Local Full-Text Search'; \
              $sc.Save(); \
              Write-Output $lnk"
         );

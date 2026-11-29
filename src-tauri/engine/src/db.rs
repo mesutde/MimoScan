@@ -7,6 +7,7 @@ use crate::query::{
     compile_anytxt_query, compile_comprehensive_prefix_query, fold_with_utf16_map,
     normalize_turkish_fold,
 };
+use crate::smart_patterns::{find_smart_matches_in_line, parse_smart_query, SmartPatternKind};
 use chrono::{Duration, Local, TimeZone};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
@@ -30,6 +31,7 @@ pub struct FileUpsert {
     pub category: String,
     pub size: u64,
     pub last_modify: i64,
+    pub created_at: i64,
     pub line_count: usize,
     pub encoding: String,
     pub text: String,
@@ -220,6 +222,7 @@ impl IndexDb {
                 category TEXT NOT NULL,
                 size INTEGER NOT NULL,
                 last_modify INTEGER NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT 0,
                 line_count INTEGER NOT NULL DEFAULT 0,
                 encoding TEXT NOT NULL DEFAULT 'UTF-8',
                 indexed_at INTEGER NOT NULL
@@ -333,6 +336,24 @@ impl IndexDb {
             );
             let _ = conn.execute(
                 "ALTER TABLE file_audit ADD COLUMN ocr_used INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+
+        let has_files_created_at: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(files)")
+                .map_err(|e| e.to_string())?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            cols.iter().any(|c| c == "created_at")
+        };
+        if !has_files_created_at {
+            let _ = conn.execute(
+                "ALTER TABLE files ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
                 [],
             );
         }
@@ -878,8 +899,8 @@ impl IndexDb {
                 tx.execute(
                     "UPDATE files
                      SET name = ?1, dir = ?2, ext = ?3, category = ?4, size = ?5,
-                         last_modify = ?6, line_count = ?7, encoding = ?8, indexed_at = ?9
-                     WHERE fid = ?10",
+                         last_modify = ?6, created_at = ?7, line_count = ?8, encoding = ?9, indexed_at = ?10
+                     WHERE fid = ?11",
                     params![
                         item.name,
                         item.dir,
@@ -887,6 +908,7 @@ impl IndexDb {
                         item.category,
                         item.size as i64,
                         item.last_modify,
+                        item.created_at,
                         item.line_count as i64,
                         item.encoding,
                         now,
@@ -899,8 +921,8 @@ impl IndexDb {
                 fid
             } else {
                 tx.execute(
-                    "INSERT INTO files(path, name, dir, ext, category, size, last_modify, line_count, encoding, indexed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    "INSERT INTO files(path, name, dir, ext, category, size, last_modify, created_at, line_count, encoding, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         item.path,
                         item.name,
@@ -909,6 +931,7 @@ impl IndexDb {
                         item.category,
                         item.size as i64,
                         item.last_modify,
+                        item.created_at,
                         item.line_count as i64,
                         item.encoding,
                         now
@@ -1238,6 +1261,11 @@ impl IndexDb {
     }
 
     pub fn search(&self, req: &SearchRequest) -> Result<SearchResponse, String> {
+        if !req.name_only && !req.use_regex {
+            if let Some((kind, extra_terms)) = parse_smart_query(&req.query) {
+                return self.search_smart_pattern(req, kind, &extra_terms);
+            }
+        }
         if req.use_regex {
             return self.search_regex(req);
         }
@@ -1484,7 +1512,8 @@ impl IndexDb {
                 f.dir,
                 f.ext,
                 f.category,
-                f.line_count
+                f.line_count,
+                f.created_at
              {raw_join}
              WHERE {where_sql}
              ORDER BY {order_sql}
@@ -1511,6 +1540,7 @@ impl IndexDb {
                     row.get::<_, String>(9)?,
                     row.get::<_, String>(10)?,
                     row.get::<_, i64>(11)?,
+                    row.get::<_, i64>(12)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -1530,6 +1560,7 @@ impl IndexDb {
                 ext,
                 category,
                 line_count,
+                created_at_db,
             ) = r.map_err(|e| e.to_string())?;
 
             let mut adjacent_hit = false;
@@ -1574,6 +1605,7 @@ impl IndexDb {
             records.push(SearchResultRecord {
                 fid: fid.to_string(),
                 last_modify,
+                created_at: resolve_created_at(created_at_db, &file),
                 size: size.max(0) as u64,
                 file,
                 score,
@@ -1699,7 +1731,7 @@ impl IndexDb {
         bind_values.push(Value::Integer(offset));
 
         let sql = format!(
-            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count
+            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at
              FROM files f
              WHERE {where_sql}
              ORDER BY {order_sql}
@@ -1719,18 +1751,20 @@ impl IndexDb {
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
         let mut records = Vec::new();
         for item in rows {
-            let (fid, last_modify, size, file, name, dir, ext, category, line_count) =
+            let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db) =
                 item.map_err(|e| e.to_string())?;
             let selection = find_folded_selections_utf16(&file, &[q.to_string()]);
             records.push(SearchResultRecord {
                 fid: fid.to_string(),
                 last_modify,
+                created_at: resolve_created_at(created_at_db, &file),
                 size: size.max(0) as u64,
                 file: file.clone(),
                 score: 10.0,
@@ -1813,7 +1847,7 @@ impl IndexDb {
 
         let where_sql = base_clauses.join(" AND ");
         let sql = format!(
-            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, r.txt_zstd
+            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at, r.txt_zstd
              FROM files f
              JOIN files_raw r ON r.fid = f.fid
              WHERE {where_sql}"
@@ -1833,7 +1867,8 @@ impl IndexDb {
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, i64>(8)?,
-                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -1846,7 +1881,7 @@ impl IndexDb {
             .filter(|s| !s.is_empty() && *s != "all");
 
         for item in rows {
-            let (fid, last_modify, size, file, name, dir, ext, category, line_count, zstd_blob) =
+            let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db, zstd_blob) =
                 item.map_err(|e| e.to_string())?;
 
             let mut match_count = 0usize;
@@ -1891,6 +1926,7 @@ impl IndexDb {
             all_matched.push(SearchResultRecord {
                 fid: fid.to_string(),
                 last_modify,
+                created_at: resolve_created_at(created_at_db, &file),
                 size: size.max(0) as u64,
                 file,
                 score: (match_count as f64) * 10.0,
@@ -1955,6 +1991,197 @@ impl IndexDb {
         })
     }
 
+    fn search_smart_pattern(
+        &self,
+        req: &SearchRequest,
+        kind: SmartPatternKind,
+        extra_terms: &[String],
+    ) -> Result<SearchResponse, String> {
+        let started = Instant::now();
+        let session_id = req
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let request_id = req.request_id.unwrap_or(1);
+
+        let mut base_clauses = vec!["1=1".to_string()];
+        let mut base_binds: Vec<Value> = Vec::new();
+        append_metadata_filters(req, &mut base_clauses, &mut base_binds);
+
+        let where_sql = base_clauses.join(" AND ");
+        let sql = format!(
+            "SELECT f.fid, f.last_modify, f.size, f.path, f.name, f.dir, f.ext, f.category, f.line_count, f.created_at, r.txt_zstd
+             FROM files f
+             JOIN files_raw r ON r.fid = f.fid
+             WHERE {where_sql}"
+        );
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(base_binds.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let folded_extra: Vec<String> = extra_terms
+            .iter()
+            .map(|t| normalize_turkish_fold(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let selected_cat = req
+            .file_category
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "all");
+
+        let mut category_counts: HashMap<String, usize> = HashMap::new();
+        let mut all_matched: Vec<SearchResultRecord> = Vec::new();
+
+        for item in rows {
+            let (
+                fid,
+                last_modify,
+                size,
+                file,
+                name,
+                dir,
+                ext,
+                category,
+                line_count,
+                created_at_db,
+                zstd_blob,
+            ) = item.map_err(|e| e.to_string())?;
+
+            let txt = decompress_zstd(&zstd_blob);
+            if !folded_extra.is_empty() {
+                let folded_doc = normalize_turkish_fold(&format!("{name}\n{txt}"));
+                if !folded_extra.iter().all(|et| folded_doc.contains(et)) {
+                    continue;
+                }
+            }
+
+            let mut match_count = 0usize;
+            let mut first_line: Option<(String, usize, usize)> = None;
+            for line in txt.lines() {
+                let hits = find_smart_matches_in_line(line, kind);
+                if !hits.is_empty() {
+                    if first_line.is_none() {
+                        first_line = Some((line.to_string(), hits[0].0, hits[0].1));
+                    }
+                    match_count += hits.len();
+                    if match_count >= 50 {
+                        break;
+                    }
+                }
+            }
+            if match_count == 0 {
+                continue;
+            }
+
+            *category_counts.entry(category.clone()).or_insert(0) += 1;
+            if let Some(cat) = selected_cat {
+                let matches_cat = match cat {
+                    "office_pdf" => category == "office" || category == "pdf",
+                    "ebook_mindmap" => {
+                        category == "ebook" || category == "mindmap" || category == "email"
+                    }
+                    other => category == other,
+                };
+                if !matches_cat {
+                    continue;
+                }
+            }
+
+            let (snipset, selection) = if let Some((line_txt, b_start, b_end)) = first_line {
+                build_smart_snippet(&line_txt, kind, b_start, b_end)
+            } else {
+                (String::new(), Vec::new())
+            };
+
+            all_matched.push(SearchResultRecord {
+                fid: fid.to_string(),
+                last_modify,
+                created_at: resolve_created_at(created_at_db, &file),
+                size: size.max(0) as u64,
+                file,
+                score: (match_count as f64) * 15.0,
+                snipset,
+                selection,
+                name,
+                dir,
+                ext,
+                category,
+                line_count: line_count.max(0) as usize,
+                exact_match: true,
+            });
+        }
+
+        match req.sort_by.as_deref() {
+            Some("mtime_desc") => all_matched.sort_by(|a, b| b.last_modify.cmp(&a.last_modify)),
+            Some("mtime_asc") => all_matched.sort_by(|a, b| a.last_modify.cmp(&b.last_modify)),
+            Some("size_desc") => all_matched.sort_by(|a, b| b.size.cmp(&a.size)),
+            Some("size_asc") => all_matched.sort_by(|a, b| a.size.cmp(&b.size)),
+            Some("name_asc") => {
+                all_matched.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+            Some("name_desc") => {
+                all_matched.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase()))
+            }
+            Some("ext_asc") => all_matched.sort_by(|a, b| a.ext.cmp(&b.ext)),
+            Some("ext_desc") => all_matched.sort_by(|a, b| b.ext.cmp(&a.ext)),
+            Some("path_asc") => all_matched.sort_by(|a, b| a.dir.cmp(&b.dir)),
+            Some("path_desc") => all_matched.sort_by(|a, b| b.dir.cmp(&a.dir)),
+            _ => all_matched.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.last_modify.cmp(&a.last_modify))
+            }),
+        }
+
+        let total_hits = all_matched.len();
+        let limit = req.limit.clamp(1, 500);
+        let offset = req.offset.min(total_hits);
+        let records = all_matched.into_iter().skip(offset).take(limit).collect();
+
+        if req.record_history {
+            let now = chrono::Utc::now().timestamp_millis();
+            let _ = conn.execute(
+                "INSERT INTO search_history(query, used_at) VALUES (?1, ?2)
+                 ON CONFLICT(query) DO UPDATE SET used_at = excluded.used_at",
+                params![req.query.trim(), now],
+            );
+        }
+
+        let mut terms = vec![kind.token().to_string()];
+        terms.extend(extra_terms.iter().cloned());
+
+        Ok(SearchResponse {
+            session_id,
+            request_id,
+            total_hits,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            records,
+            fts_query: format!("AKILLI: {} ({})", kind.token(), kind.display_label()),
+            parsed_terms: terms,
+            query_error: None,
+            category_counts,
+        })
+    }
+
     pub fn get_fragments(
         &self,
         fid_str: &str,
@@ -1980,22 +2207,24 @@ impl IndexDb {
             .map_err(|e| format!("Belge bulunamadı (fid={fid}): {e}"))?
         };
 
-        let (hits, total_hits) = if use_regex {
-            if let Ok(re) = RegexBuilder::new(query.trim()).case_insensitive(true).build() {
-                scan_zstd_fragments_regex(&zstd_blob, &re, max_hits)
+        let (hits, total_hits) = if !use_regex {
+            if let Some((kind, _)) = parse_smart_query(query) {
+                scan_zstd_fragments_smart(&zstd_blob, kind, max_hits)
             } else {
-                (Vec::new(), 0)
+                let terms = match compile_anytxt_query(query) {
+                    Ok(c) => c.positive_terms,
+                    Err(_) => query
+                        .split_whitespace()
+                        .map(|s| s.trim_matches('"').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                };
+                scan_zstd_fragments(&zstd_blob, &terms, max_hits)
             }
+        } else if let Ok(re) = RegexBuilder::new(query.trim()).case_insensitive(true).build() {
+            scan_zstd_fragments_regex(&zstd_blob, &re, max_hits)
         } else {
-            let terms = match compile_anytxt_query(query) {
-                Ok(c) => c.positive_terms,
-                Err(_) => query
-                    .split_whitespace()
-                    .map(|s| s.trim_matches('"').to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            };
-            scan_zstd_fragments(&zstd_blob, &terms, max_hits)
+            (Vec::new(), 0)
         };
 
         Ok(GetFragmentResponse {
@@ -2560,6 +2789,110 @@ fn find_folded_selections_utf16(text: &str, terms: &[String]) -> Vec<SelectionSp
     spans
 }
 
+fn resolve_created_at(stored: i64, file_path: &str) -> i64 {
+    if stored > 0 {
+        return stored;
+    }
+    std::fs::metadata(file_path)
+        .ok()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn build_smart_snippet(
+    line: &str,
+    kind: SmartPatternKind,
+    byte_start: usize,
+    _byte_end: usize,
+) -> (String, Vec<SelectionSpan>) {
+    let char_start = line[..byte_start].chars().count();
+    let total_chars = line.chars().count();
+    let left_c = char_start.saturating_sub(65);
+    let right_c = (char_start + 135).min(total_chars);
+    let win_start_b = line
+        .char_indices()
+        .nth(left_c)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let win_end_b = line
+        .char_indices()
+        .nth(right_c)
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    let mut slice = line[win_start_b..win_end_b].to_string();
+    let mut prefix_u16 = 0usize;
+    if left_c > 0 {
+        slice = format!("…{slice}");
+        prefix_u16 = 1;
+    }
+    if right_c < total_chars {
+        slice.push('…');
+    }
+    let slice_body_offset = if left_c > 0 { '…'.len_utf8() } else { 0 };
+    let search_slice = &slice[slice_body_offset..slice.len().saturating_sub(if right_c < total_chars { '…'.len_utf8() } else { 0 })];
+    let mut spans = Vec::new();
+    for (ms, me) in find_smart_matches_in_line(search_slice, kind) {
+        let su16 = prefix_u16 + search_slice[..ms].encode_utf16().count();
+        let eu16 = prefix_u16 + search_slice[..me].encode_utf16().count();
+        spans.push(SelectionSpan {
+            start: su16,
+            end: eu16,
+            term: search_slice[ms..me].to_string(),
+        });
+    }
+    (slice, spans)
+}
+
+fn scan_zstd_fragments_smart(
+    zstd_blob: &[u8],
+    kind: SmartPatternKind,
+    max_hits: usize,
+) -> (Vec<FragmentHit>, usize) {
+    let mut hits = Vec::new();
+    let mut total_hits = 0usize;
+    let mut line_char_offset_u16 = 0usize;
+    let cap = max_hits.max(1);
+
+    decode_zstd_lines_early(zstd_blob, |line_idx, line| {
+        let line_len_u16 = line.encode_utf16().count();
+        for (ms, me) in find_smart_matches_in_line(line, kind) {
+            total_hits += 1;
+            if hits.len() < cap {
+                let col_u16 = line[..ms].encode_utf16().count();
+                let len_u16 = line[ms..me].encode_utf16().count();
+                let trimmed = line.trim();
+                let lead_u16 = line
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(|c| c.len_utf16())
+                    .sum::<usize>();
+                let sel_start = col_u16.saturating_sub(lead_u16);
+                let matched_str = line[ms..me].to_string();
+                hits.push(FragmentHit {
+                    hit_index: hits.len(),
+                    line_number: line_idx + 1,
+                    column: col_u16 + 1,
+                    char_offset: line_char_offset_u16 + col_u16,
+                    length: len_u16,
+                    snippet: trimmed.chars().take(240).collect(),
+                    selection: vec![SelectionSpan {
+                        start: sel_start,
+                        end: sel_start + len_u16,
+                        term: matched_str.clone(),
+                    }],
+                    matched_term: matched_str,
+                });
+            }
+        }
+        line_char_offset_u16 += line_len_u16 + 1;
+        hits.len() < cap
+    });
+
+    (hits, total_hits)
+}
+
 fn scan_zstd_fragments_regex(
     zstd_blob: &[u8],
     re: &Regex,
@@ -2789,9 +3122,10 @@ mod tests {
                 category: "office".into(),
                 size: 4096,
                 last_modify: 1_700_000_000_000,
+                created_at: 1_699_000_000_000,
                 line_count: 2,
                 encoding: "XLSX/XML".into(),
-                text: "EMRE BİÇİCİ\t0593 511 66 26\tMESUT DEMİRCİ \t0505 330 14 68".into(),
+                text: "EMRE BİÇİCİ\t0593 511 66 26\tMESUT DEMİRCİ \t0505 330 14 68\tTC: 10000000146\tTEL: +90 507 908 21 45".into(),
             },
             FileUpsert {
                 path: "C:\\demo\\draft.txt".into(),
@@ -2801,9 +3135,10 @@ mod tests {
                 category: "text".into(),
                 size: 64,
                 last_modify: 1_700_000_000_000,
+                created_at: 1_699_000_000_000,
                 line_count: 1,
                 encoding: "UTF-8".into(),
-                text: "Rust draft 0505-111-22-33 taslak metni.".into(),
+                text: "Rust draft 0505-111-22-33 sahte TC: 12345678901 taslak metni.".into(),
             },
         ])
         .unwrap();
@@ -2864,6 +3199,7 @@ mod tests {
             category: "text".into(),
             size: 128,
             last_modify: 1_700_000_000_000,
+            created_at: 1_699_000_000_000,
             line_count: 1,
             encoding: "UTF-8".into(),
             text: "321 KADİR DEMİRCİOĞLU MESUT ALT GELİR".into(),
@@ -2929,6 +3265,36 @@ mod tests {
             .get_fragments(&res.records[0].fid, "demirci", 50, false)
             .unwrap();
         assert_eq!(frags.total_hits, 1);
+        assert_eq!(res.records[0].created_at, 1_699_000_000_000);
+
+        let tc_res = db
+            .search(&SearchRequest {
+                query: "@tc".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tc_res.total_hits, 1);
+        assert_eq!(tc_res.records[0].name, "Ö B REHBER.xlsx");
+
+        let tel_res = db
+            .search(&SearchRequest {
+                query: "@tel".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tel_res.total_hits, 2);
+
+        let tel_filtered = db
+            .search(&SearchRequest {
+                query: "@tel mesut".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tel_filtered.total_hits, 1);
+        assert_eq!(tel_filtered.records[0].name, "Ö B REHBER.xlsx");
 
         drop(db);
         let _ = std::fs::remove_file(path);

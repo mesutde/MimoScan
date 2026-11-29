@@ -156,6 +156,7 @@ impl IndexerService {
         let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
         let size = meta.len();
         let last_modify = meta_mtime_ms(&meta);
+        let created_at = meta_ctime_ms(&meta);
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -181,6 +182,7 @@ impl IndexerService {
                     category: category.to_string(),
                     size,
                     last_modify,
+                    created_at,
                     line_count: doc.line_count,
                     encoding: doc.encoding,
                     text: doc.text,
@@ -285,7 +287,7 @@ impl IndexerService {
             let existing = self.db.snapshot_root_files(root_path)?;
             let existing_audit = self.db.snapshot_root_audit(root_path)?;
             let mut seen_paths_lower: HashSet<String> = HashSet::new();
-            let mut pending_parse: Vec<(PathBuf, String, String, u64, i64)> = Vec::new();
+            let mut pending_parse: Vec<(PathBuf, String, String, u64, i64, i64)> = Vec::new();
             let mut audit_skips: Vec<FileAuditEntry> = Vec::new();
             let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -455,12 +457,14 @@ impl IndexerService {
                     }
                 }
 
+                let created_at = meta_ctime_ms(&meta);
                 pending_parse.push((
                     p.to_path_buf(),
                     ext,
                     category.to_string(),
                     size,
                     last_modify,
+                    created_at,
                 ));
 
                 if total_scanned % 250 == 0 {
@@ -543,7 +547,7 @@ impl IndexerService {
                         let res_tx = res_tx;
                         pending_parse
                             .par_iter()
-                            .for_each(|(path, ext, category, size, last_modify)| {
+                            .for_each(|(path, ext, category, size, last_modify, created_at)| {
                                 if cancel_flag.load(Ordering::Relaxed) {
                                     return;
                                 }
@@ -630,6 +634,7 @@ impl IndexerService {
                                             category: category.clone(),
                                             size: *size,
                                             last_modify: *last_modify,
+                                            created_at: *created_at,
                                             line_count: doc.line_count,
                                             encoding: doc.encoding,
                                             text: doc.text,
@@ -985,6 +990,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
         };
         let size = meta.len();
         let last_modify = meta_mtime_ms(&meta);
+        let created_at = meta_ctime_ms(&meta);
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1005,6 +1011,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
                     category: category.to_string(),
                     size,
                     last_modify,
+                    created_at,
                     line_count: doc.line_count,
                     encoding: doc.encoding,
                     text: doc.text,
@@ -1076,6 +1083,14 @@ pub fn meta_mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+pub fn meta_ctime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|| meta_mtime_ms(meta))
 }
 
 pub fn format_export_report(

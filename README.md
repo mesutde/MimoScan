@@ -1,19 +1,21 @@
 <img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
 
 
-# MimoScan v0.4.0
+# MimoScan v0.5.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.5.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
-> 🇹🇷 **İthaf:** *Bu yazılım, Kamuran Hanım'ın belgelerine ve arşivine kolayca ulaşabilmesi için gönülden gelen bir istek ve faydalı olabilme düşüncesiyle geliştirilmiştir.*  
-> *Herkesin ücretsiz kullanımına sunulan bu çalışmanın hayırlı işlere vesile olmasını dileriz. Allah kendisine sağlık, afiyet ve huzur versin. Dualarınızı eksik etmeyin.*
+> 🇹🇷 **İthaf:** *Bazen küçük bir katkının, bir başkasının hayatında büyük kolaylıklar sağlayabileceğine inanıyorum.*  
+> *Bu düşünceyle, Kamuran Hanım'ın belgelerine ve arşivine daha kolay ulaşabilmesine yardımcı olmak amacıyla bu yazılımı geliştirdim. Tamamen ücretsiz ve [açık kaynaklı](https://github.com/mesutde/MimoScan) olarak herkesin kullanımına sunduğum bu çalışmanın güzel ve hayırlı işlere vesile olmasını temenni ediyorum.*  
+> *Allah kendisine sağlık, afiyet, huzur ve hayırlı ömürler nasip etsin. Dualarınızı eksik etmeyin.*
 >
-> 🇬🇧 **Dedication:** *This software was created with sincere dedication and a wish to be genuinely helpful so Kamuran Hanım can easily reach her documents and archives. Offered free for everyone's benefit — may it serve good causes, and may God grant her health, well-being, and peace.*
+> 🇬🇧 **Dedication:** *I believe that sometimes even a small contribution can bring great ease to someone else's life.*  
+> *With this thought, I developed this software to help Kamuran Hanım reach her documents and archives more easily. Offered completely free and [open-source](https://github.com/mesutde/MimoScan) for everyone's benefit — may this work serve good and meaningful causes. May God grant her health, well-being, peace, and a blessed life.*
 
 ---
 
@@ -41,14 +43,16 @@
   - **Birlikte Arama (`---`)**: `mesut---demirci` — aynı belgede her iki ifade de geçiyorsa listeler (VE / AND).
   - **Hariç Tutma (`!!!`)**: `mesut!!!demirci` — belgede iki ifadeden hiçbiri geçmiyorsa listeler (DEĞİL / NOR).
   - **Çift Virgül (`,,`) Çoklu Sorgu**: `mesut,, demirci,, davetname` ayrı sorguları tek listede toplar; tek virgül (`,`) metnin parçası olarak korunur.
+  - **Akıllı Kısayol Aramaları (`@tc`, `@tel`, `@mail`, `@iban`, `@vkn`, ...)**: Arama çubuğundaki büyüteç ikonuna tıklayarak T.C. Kimlik algoritmalı doğrulama (`@tc`), telefon (`@tel`: `5xx` / `05xx` / `+90`), e-posta (`@mail`), TR IBAN Mod-97 (`@iban`), Vergi No (`@vkn`), tarih, tutar, URL, plaka ve IP aramalarını tek tıkla başlatın.
   - **Dosya Adı / Yol Modu (`Ad / Yol`) & Ön Ekler**: `name:rehber`, `path:2024` veya tek tık *Ad/Yol* modu.
   - **Boolean, Yakınlık & Regex**: `&` (VE), `|` (VEYA), `!` (DEĞİL), `"tam ifade"`, `NEAR/n` ve düzenli ifade (`Regex`) modu.
-- **Zengin Önizleme Ekranı**:
+- **Zengin Önizleme Ekranı & Tarih Görünümü**:
+  - Sonuç listesinde **Son Güncelleme** ve **Oluşturma Tarihi** belirgin rozetler hâlinde birlikte gösterilir.
   - **Tam Ekran Resim Görüntüleyici**: Resme **çift tıklayarak** tam ekran açın; tekrar **çift tıklayarak** veya **`ESC`** ile normal görünüme dönün.
   - **Excel / CSV Tablo Görünümü**, **PDF Sayfa Görselleştirme**, **Kod Sözdizimi Renklendirme** ve dosya içi canlı arama (`localSearch`).
-- **Tablo / Kart Görünümü, Kalıcı Çoklu Seçim & Belge Birleştirme (LLM Markdown & PDF)**:
+- **Tablo / Kart Görünümü, Kalıcı Çoklu Seçim & Yerleşik PDF / LLM Markdown Birleştirici**:
   - Arama değiştikçe korunan **kalıcı Checkbox seçimi**, **Listeyi Düzenle / Birleştir** penceresi, sürükle-bırak sıra değiştirme.
-  - Seçili veya haricen eklenen belgeleri (`.docx`, `.pdf`, `.udf`, `.xlsx`, `.txt`, vb.) tek tıkla **LLM analizi için birleştirilmiş Markdown (`.md`)** veya **PDF (`.pdf`)** belgesine dönüştürme.
+  - **Yerleşik TrueType PDF Motoru**: Excel/CSV dosyalarını kurumsal stillendirilmiş zebra tablolar hâlinde PDF'e aktarır; okunabilir mevcut `.pdf` dosyalarını **orijinal sayfaları bozulmadan** birleştirir; okunamayan taranmış `.pdf` dosyalarını otomatik **OCR**'dan geçirip aranabilir olarak ekler. Ayrıca LLM analizine hazır temiz Markdown (`.md`) üretir.
   - Toplu işlemler: **Klasöre Kopyala**, **Klasöre Taşı (Aktar)**, **SHA-256 / MD5 CSV Dışa Aktar** ve **Eşleşen Satırları Dışa Aktar**.
 - **Anlık Akış (Streaming) Senkronizasyonu**:
   - İndekslenen dosyalar küçük gruplar hâlinde anında WAL veritabanına işlenir; işlem yarıda kesilse bile tamamlanan dosyalar bir daha baştan taranmaz.
@@ -59,7 +63,7 @@
 
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.4.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.5.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
 
@@ -80,12 +84,15 @@
   - **Emails, eBooks, Mind Maps & Source Code**: `.eml`, `.epub`, `.mobi`, `.azw3`, `.chm`, `.djvu`, `.xmind`, `.mm`, `.mmap`, `.emmx`, `.eddx`, `.ziw`, plus 50+ code & data formats.
 - **Smart Search Syntax, Match Modes & Bilingual UI (`EN` / `TR`)**:
   - **Exact-First / Exact-Only / Prefix Modes**: Prioritizes exact matches & order-insensitive adjacent spreadsheet/CSV cell pairs (`mesut demirci` / `demirci mesut`) above optional prefix matches.
+  - **Smart Quick Pattern Search (`@tc`, `@tel`, `@mail`, `@iban`, `@vkn`, ...)**: Click the search icon dropdown to run checksum-validated Turkish ID (`@tc`), phone (`@tel`), email (`@mail`), TR IBAN Mod-97 (`@iban`), Tax ID (`@vkn`), dates, amounts, URLs, plates, and IPv4 searches.
   - **Co-occurrence (`---`)**, **Strict Exclusion (`!!!`)**, **Multi-Query (`,,`)**, `name:` / `path:` prefixes, Name/Path Everything mode, boolean (`&`, `|`, `!`), `"phrases"`, `NEAR/n`, and `Regex`.
-- **Rich Document Preview**:
+- **Rich Document Preview & Creation/Modified Timestamps**:
+  - Both **Last Modified** and **Creation Date** display clearly in Card and Table result views.
   - **Fullscreen Image Viewer**: Double-click an image to enter fullscreen; double-click again or press `ESC` to exit.
   - **Spreadsheet Table Mode** for `.xlsx` / `.csv` / `.tsv`, **PDF Page Image Rendering**, and code syntax highlighting.
-- **Persistent Selection, Drag-Order Document Merger (LLM Markdown & PDF) & Bulk Actions**:
-  - Checkbox selections persist across searches; edit the list or drop external files directly into **Merge (MD/PDF)** with drag-and-drop reordering for unified LLM-ready Markdown or PDF output, plus **Copy/Move to Folder**, **SHA-256 / MD5 CSV**, and **Matching Snippets**.
+- **Persistent Selection, Native TrueType PDF Merger & LLM Markdown Builder**:
+  - Checkbox selections persist across searches; drop external files and drag-sort inside **Merge (MD/PDF)**.
+  - **Zero-Browser Native PDF Engine**: Renders `.xlsx`/`.csv` spreadsheets as styled striped PDF tables, preserves readable original `.pdf` pages verbatim when merging, and automatically runs OCR on scanned unreadable `.pdf` documents.
 - **Streaming Incremental Sync & Built-in Local/LAN Web + MCP Server**:
   - Indexed batches flush immediately to SQLite WAL so interrupted scans resume without re-indexing completed files. Share a browser UI + `/rpc` / `/mcp` endpoints over LAN or tunnels.
 - **Windows Tray Integration**:
