@@ -1,12 +1,12 @@
 <img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
 
 
-# MimoScan v0.6.0
+# MimoScan v0.7.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.6.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.7.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
@@ -63,9 +63,24 @@
 
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.6.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.7.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
+
+> **Tamamen Çevrimdışı Kurulum:** `0.7.0` kurulum paketi **WebView2 Offline Installer** içerir. Kurulum ve uygulamanın tüm temel özellikleri (indeksleme, arama, OCR, PDF, arşivler, önizleme) internet bağlantısı olmadan çalışır. Yalnızca isteğe bağlı *Güncellemeleri Kontrol Et* ve Web/MCP sunucusunu uzaktan kullanma özellikleri ağ gerektirir.
+
+### Ek Özellikler (v0.7.0)
+
+- **Arama Davranışı:** Arama yalnızca **Enter** tuşuna veya **Ara** butonuna basıldığında başlatılır; yazarken otomatik arama yapılmaz. Öneri, kayıtlı arama, geçmiş veya akıllı `@` kısayolu seçimi açık bir seçim olduğunda hemen arar.
+- **İndeks Bakımı:** Klasörler → **Bakım / Yedek** penceresinden bütünlük kontrolü, FTS5 optimize + VACUUM, güvenli yedek alma, yedekten geri yükleme (otomatik güvenlik yedeğiyle), indeksi yeniden oluşturma ve **Taranacakların Önizlemesi** (dry-run: yeni / değişmiş / silinmiş / atlanacak dosyalar).
+- **Hariç Tutma Profilleri:** Özel, Sistem Klasörlerini Atla ve Sadece Belgeler profilleri + canlı kural testi.
+- **OCR Ayarları:** OCR dili, taranmış PDF sayfa limiti, PDF öncelikli OCR kuyruğu ve taranmış PDF'lerde OCR'ı atlama seçeneği.
+- **Arama Deneyimi:** Sonuç listesi içinde filtreleme (`Ctrl+Shift+F`), arama önerileri/otomatik tamamlama (geçmiş, kayıtlı aramalar, akıllı `@` kısayolları, dosya adları) ve iptal edilebilir ilerlemeli arama.
+- **MCP Streamable HTTP:** `POST /mcp`, `DELETE /mcp` ve `Mcp-Session-Id` oturumları; sürüm müzakeresi (`2025-06-18`, `2025-03-26`, `2024-11-05`); `mimoscan.*` araç adları (eski adlar uyumluluk için korunur).
+- **Erişilebilirlik & Tema:** Modal odak tuzağı/Esc, ARIA etiketleri, azaltılmış hareket desteği, koyu/açık tema değişkenleri ve dile duyarlı sistem tepsisi menüsü.
+- **Veritabanı adı:** `MimoScanIndex/mimoscan.db` (eski `anytext.db` otomatik olarak taşınır).
+- **Otomatik Güncelleme:** Tauri Updater altyapısı ve imzalı release workflow'u eklendi; uygulama içinden güncelleme kontrolü, indirme ilerlemesi ve yeniden başlatma. İmza anahtarları ve Authenticode sertifikası için bkz. [`docs/SIGNING.md`](docs/SIGNING.md).
+- **Dağıtım:** Kurulum dosyası tamamen çevrimdışı kurulum için WebView2 offline installer paketler; GitHub Releases üzerinden yayınlanır.
 
 ---
 
@@ -97,6 +112,19 @@
   - Indexed batches flush immediately to SQLite WAL so interrupted scans resume without re-indexing completed files. Share a browser UI + `/rpc` / `/mcp` endpoints over LAN or tunnels.
 - **Windows Tray Integration**:
   - Clicking `X` minimizes to the Windows System Tray with a notification tip; press **`Ctrl + Alt + F`** anytime to bring it back, or right-click the tray icon to quit completely.
+
+### What's New in v0.7.0
+
+- **Fully Offline Installer:** The Windows setup embeds the WebView2 Offline Installer, so installation and all core features (indexing, search, OCR, PDF, archives, preview) work without an internet connection. Only the optional update check and remote Web/MCP access require a network.
+- **Explicit Search:** Searches run only when you press **Enter** or click the **Search** button; typing no longer triggers automatic searches.
+- **Index Maintenance:** Integrity check, FTS5 optimize + VACUUM, safe backup, restore from backup (with automatic safety backup), rebuild index, and a scan preview / dry-run.
+- **Exclusion Profiles & Live Rule Tester:** Custom, Skip System Folders, and Documents Only profiles with instant path testing.
+- **OCR Settings:** OCR language, scanned PDF page limit, priority OCR queue for PDFs, and skip-OCR-for-scanned-PDFs option.
+- **Search Experience:** In-result filtering (`Ctrl+Shift+F`), search suggestions/autocomplete, and cancellable progress for regex searches.
+- **MCP Streamable HTTP:** Session-based `/mcp` endpoint (`POST`/`DELETE`), protocol version negotiation, and consistent `mimoscan.*` tool names (legacy aliases kept).
+- **Accessibility, Theme & Tray:** Modal focus trap/Esc handling, ARIA labels, reduced-motion support, theme variables, and localized tray menu/notifications.
+- **Auto Update:** Tauri Updater integration with signed release artifacts and in-app update checks. See [`docs/SIGNING.md`](docs/SIGNING.md).
+- **Database:** Index file is now `MimoScanIndex/mimoscan.db` (existing `anytext.db` is migrated automatically).
 
 ---
 

@@ -55,8 +55,17 @@ mod win_ocr {
         langs
     }
 
-    fn create_ocr_engine() -> Option<OcrEngine> {
-        // Prefer Turkish if installed, otherwise user profile / English
+    fn create_ocr_engine(language: &str) -> Option<OcrEngine> {
+        if language != "auto" && !language.is_empty() {
+            if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(language)) {
+                if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+                    if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                        return Some(engine);
+                    }
+                }
+            }
+        }
+        // Auto: Prefer Turkish if installed, otherwise user profile / English
         for tag in ["tr-TR", "en-US"] {
             if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
                 if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
@@ -106,9 +115,9 @@ mod win_ocr {
         }
     }
 
-    pub fn ocr_image_bytes(bytes: &[u8]) -> Option<String> {
+    pub fn ocr_image_bytes(bytes: &[u8], language: &str) -> Option<String> {
         ensure_winrt();
-        let engine = create_ocr_engine()?;
+        let engine = create_ocr_engine(language)?;
         let stream = bytes_to_mem_stream(bytes)?;
         let ras: IRandomAccessStream = windows::core::Interface::cast(&stream).ok()?;
         let decoder = BitmapDecoder::CreateAsync(&ras).ok()?.join().ok()?;
@@ -122,7 +131,8 @@ mod win_ocr {
         let Some(stream) = bytes_to_mem_stream(bytes) else {
             return pages;
         };
-        let Ok(ras): Result<IRandomAccessStream, _> = windows::core::Interface::cast(&stream) else {
+        let Ok(ras): Result<IRandomAccessStream, _> = windows::core::Interface::cast(&stream)
+        else {
             return pages;
         };
         let Ok(doc) = PdfDocument::LoadFromStreamAsync(&ras)
@@ -163,7 +173,8 @@ mod win_ocr {
                 continue;
             }
             if let Ok(input) = page_stream.GetInputStreamAt(0) {
-                if let Ok(reader) = windows::Storage::Streams::DataReader::CreateDataReader(&input) {
+                if let Ok(reader) = windows::Storage::Streams::DataReader::CreateDataReader(&input)
+                {
                     if reader
                         .LoadAsync(size as u32)
                         .ok()
@@ -212,9 +223,9 @@ mod win_ocr {
         Some((buf, total_pages))
     }
 
-    pub fn ocr_pdf_bytes(bytes: &[u8], max_pages: u32) -> Option<String> {
+    pub fn ocr_pdf_bytes(bytes: &[u8], max_pages: u32, language: &str) -> Option<String> {
         ensure_winrt();
-        let engine = create_ocr_engine()?;
+        let engine = create_ocr_engine(language)?;
         let stream = bytes_to_mem_stream(bytes)?;
         let ras: IRandomAccessStream = windows::core::Interface::cast(&stream).ok()?;
         let doc = PdfDocument::LoadFromStreamAsync(&ras).ok()?.join().ok()?;
@@ -281,11 +292,14 @@ fn find_tesseract_binary() -> Option<(PathBuf, Option<PathBuf>)> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("ocr").join("tesseract").join("tesseract.exe"));
             candidates.push(dir.join("tesseract").join("tesseract.exe"));
-            candidates.push(dir.join("AnytextOCR").join("tesseract.exe"));
         }
     }
-    candidates.push(PathBuf::from(r"C:\Program Files\Tesseract-OCR\tesseract.exe"));
-    candidates.push(PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+    ));
+    candidates.push(PathBuf::from(
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ));
 
     for bin in candidates {
         if bin.exists() {
@@ -349,10 +363,19 @@ fn run_hidden_command(program: &str, args: &[&str], _cwd: Option<&Path>) -> Resu
     }
 }
 
-fn tesseract_ocr_image_bytes(bytes: &[u8]) -> Option<String> {
-    let (bin, tessdata) = find_tesseract_binary()?;
-    let langs = tesseract_languages(&bin, tessdata.as_deref());
-    let lang_arg = if langs.iter().any(|l| l == "tur") && langs.iter().any(|l| l == "eng") {
+fn resolve_tesseract_lang(langs: &[String], language: &str) -> String {
+    let wanted: Vec<&str> = match language {
+        "tr-TR" | "tr" | "tur" => vec!["tur"],
+        "en-US" | "en" | "eng" => vec!["eng"],
+        other if !other.is_empty() && other != "auto" => vec![other],
+        _ => Vec::new(),
+    };
+    for w in &wanted {
+        if langs.iter().any(|l| l == w) {
+            return (*w).to_string();
+        }
+    }
+    if langs.iter().any(|l| l == "tur") && langs.iter().any(|l| l == "eng") {
         "tur+eng".to_string()
     } else if langs.iter().any(|l| l == "tur") {
         "tur".to_string()
@@ -362,14 +385,23 @@ fn tesseract_ocr_image_bytes(bytes: &[u8]) -> Option<String> {
         first.clone()
     } else {
         "eng".to_string()
-    };
+    }
+}
+
+fn tesseract_ocr_image_bytes(bytes: &[u8], language: &str) -> Option<String> {
+    let (bin, tessdata) = find_tesseract_binary()?;
+    let langs = tesseract_languages(&bin, tessdata.as_deref());
+    let lang_arg = resolve_tesseract_lang(&langs, language);
 
     let tmp_id = format!(
-        "anytext_ocr_{}_{:?}.img",
+        "mimoscan_ocr_{}_{:?}.img",
         std::process::id(),
         std::thread::current().id()
     )
-    .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.', "_");
+    .replace(
+        |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.',
+        "_",
+    );
     let tmp_path = std::env::temp_dir().join(tmp_id);
     std::fs::write(&tmp_path, bytes).ok()?;
 
@@ -439,31 +471,38 @@ pub fn detect_ocr_engines() -> Vec<OcrEngineInfo> {
     ]
 }
 
-pub fn ocr_image_bytes_with_engine(bytes: &[u8], engine_id: &str) -> Option<(String, &'static str)> {
+pub fn ocr_image_bytes_with_engine(
+    bytes: &[u8],
+    engine_id: &str,
+    language: &str,
+) -> Option<(String, &'static str)> {
     match engine_id {
         "tesseract" => {
-            let txt = tesseract_ocr_image_bytes(bytes)?;
+            let txt = tesseract_ocr_image_bytes(bytes, language)?;
             Some((txt, "OCR/Tesseract"))
         }
         "windows_ocr" => {
             #[cfg(windows)]
             {
-                let txt = run_catch_unwind(|| win_ocr::ocr_image_bytes(bytes)).flatten()?;
+                let txt =
+                    run_catch_unwind(|| win_ocr::ocr_image_bytes(bytes, language)).flatten()?;
                 Some((txt, "OCR/Windows"))
             }
             #[cfg(not(windows))]
             {
-                let _ = bytes;
+                let _ = (bytes, language);
                 None
             }
         }
         _ => {
             // Auto: Windows OCR first (built-in, fast), then Tesseract fallback
             #[cfg(windows)]
-            if let Some(txt) = run_catch_unwind(|| win_ocr::ocr_image_bytes(bytes)).flatten() {
+            if let Some(txt) =
+                run_catch_unwind(|| win_ocr::ocr_image_bytes(bytes, language)).flatten()
+            {
                 return Some((txt, "OCR/Windows"));
             }
-            if let Some(txt) = tesseract_ocr_image_bytes(bytes) {
+            if let Some(txt) = tesseract_ocr_image_bytes(bytes, language) {
                 return Some((txt, "OCR/Tesseract"));
             }
             None
@@ -471,16 +510,22 @@ pub fn ocr_image_bytes_with_engine(bytes: &[u8], engine_id: &str) -> Option<(Str
     }
 }
 
-pub fn ocr_pdf_bytes_with_engine(bytes: &[u8], engine_id: &str) -> Option<(String, &'static str)> {
+pub fn ocr_pdf_bytes_with_engine(
+    bytes: &[u8],
+    engine_id: &str,
+    language: &str,
+    max_pages: u32,
+) -> Option<(String, &'static str)> {
+    let page_limit = max_pages.clamp(1, 500);
     #[cfg(windows)]
     {
         if engine_id == "tesseract" {
-            let pages = run_catch_unwind(|| win_ocr::render_pdf_pages_as_png(bytes, 50))
+            let pages = run_catch_unwind(|| win_ocr::render_pdf_pages_as_png(bytes, page_limit))
                 .unwrap_or_default();
             if !pages.is_empty() {
                 let mut out = String::new();
                 for (idx, png) in pages.iter().enumerate() {
-                    if let Some(txt) = tesseract_ocr_image_bytes(png) {
+                    if let Some(txt) = tesseract_ocr_image_bytes(png, language) {
                         if !out.is_empty() {
                             out.push_str("\n\n");
                         }
@@ -493,16 +538,18 @@ pub fn ocr_pdf_bytes_with_engine(bytes: &[u8], engine_id: &str) -> Option<(Strin
             }
         }
 
-        if let Some(txt) = run_catch_unwind(|| win_ocr::ocr_pdf_bytes(bytes, 50)).flatten() {
+        if let Some(txt) =
+            run_catch_unwind(|| win_ocr::ocr_pdf_bytes(bytes, page_limit, language)).flatten()
+        {
             return Some((txt, "PDF/OCR-Windows"));
         }
 
         if engine_id == "auto" && find_tesseract_binary().is_some() {
-            let pages = run_catch_unwind(|| win_ocr::render_pdf_pages_as_png(bytes, 50))
+            let pages = run_catch_unwind(|| win_ocr::render_pdf_pages_as_png(bytes, page_limit))
                 .unwrap_or_default();
             let mut out = String::new();
             for (idx, png) in pages.iter().enumerate() {
-                if let Some(txt) = tesseract_ocr_image_bytes(png) {
+                if let Some(txt) = tesseract_ocr_image_bytes(png, language) {
                     if !out.is_empty() {
                         out.push_str("\n\n");
                     }
@@ -517,12 +564,15 @@ pub fn ocr_pdf_bytes_with_engine(bytes: &[u8], engine_id: &str) -> Option<(Strin
     }
     #[cfg(not(windows))]
     {
-        let _ = (bytes, engine_id);
+        let _ = (bytes, engine_id, language, page_limit);
         None
     }
 }
 
-pub fn render_pdf_page_preview_base64(path: &Path, page_index: u32) -> Result<(String, u32), String> {
+pub fn render_pdf_page_preview_base64(
+    path: &Path,
+    page_index: u32,
+) -> Result<(String, u32), String> {
     #[cfg(windows)]
     {
         let bytes = std::fs::read(path).map_err(|e| format!("PDF okunamadı: {e}"))?;
@@ -563,4 +613,19 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_tesseract_language_preferences() {
+        let langs = vec!["eng".to_string(), "tur".to_string()];
+        assert_eq!(resolve_tesseract_lang(&langs, "auto"), "tur+eng");
+        assert_eq!(resolve_tesseract_lang(&langs, "tr-TR"), "tur");
+        assert_eq!(resolve_tesseract_lang(&langs, "en-US"), "eng");
+        assert_eq!(resolve_tesseract_lang(&langs, "de-DE"), "tur+eng");
+        assert_eq!(resolve_tesseract_lang(&[], "tr-TR"), "eng");
+    }
 }

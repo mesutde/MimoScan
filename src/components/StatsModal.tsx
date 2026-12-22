@@ -9,8 +9,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { useModalA11y } from "../hooks/useModalA11y";
 import type { Lang, TDict } from "../i18n";
 import type { IndexStatsReport } from "../types";
+import { localizeBackendMessage } from "../utils/backendMessages";
 import { formatBytes } from "./PreviewPane";
 
 interface StatsModalProps {
@@ -57,12 +59,17 @@ export const StatsModal: React.FC<StatsModalProps> = ({
     return () => clearTimeout(timer);
   }, [loadReport]);
 
+  const dialogRef = useModalA11y(open, onClose);
   if (!open) return null;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.statsTitle}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -170,7 +177,7 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                           setSearchFilter(rc.reason);
                         }}
                       >
-                        <span>{rc.reason}</span>
+                        <span>{localizeBackendMessage(rc.reason, lang)}</span>
                         <strong>{rc.count.toLocaleString(localeStr)}</strong>
                       </button>
                     ))}
@@ -250,7 +257,9 @@ export const StatsModal: React.FC<StatsModalProps> = ({
                                   : t.badgeError}
                             </span>
                           </td>
-                          <td className="audit-reason-cell">{entry.reason}</td>
+                          <td className="audit-reason-cell">
+                    {localizeBackendMessage(entry.reason, lang)}
+                  </td>
                         </tr>
                       ))}
                     </tbody>

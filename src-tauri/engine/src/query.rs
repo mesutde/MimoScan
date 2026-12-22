@@ -1,4 +1,4 @@
-//! AnyTXT query language to SQLite FTS5 translator with Turkish/Unicode folding,
+//! MimoScan query language to SQLite FTS5 translator with Turkish/Unicode folding,
 //! double-comma (`,,`) multi-term OR splitting, and `name:` / `path:` prefixes.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +204,7 @@ fn strip_field_prefixes(input: &str) -> (String, Vec<String>, Vec<String>) {
     (remainder.trim().to_string(), names, paths)
 }
 
-pub fn compile_anytxt_query(raw: &str) -> Result<CompiledQuery, String> {
+pub fn compile_mimoscan_query(raw: &str) -> Result<CompiledQuery, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Arama sorgusu boş olamaz.".to_string());
@@ -330,7 +330,10 @@ pub fn compile_comprehensive_prefix_query(raw: &str) -> Result<CompiledQuery, St
     })
 }
 
-fn compile_single_clause(trimmed: &str, auto_prefix: bool) -> Result<(String, Vec<String>), String> {
+fn compile_single_clause(
+    trimmed: &str,
+    auto_prefix: bool,
+) -> Result<(String, Vec<String>), String> {
     let mut tokens = tokenize(trimmed)?;
     if tokens.is_empty() {
         return Err("Geçerli bir arama terimi girin.".to_string());
@@ -524,7 +527,9 @@ fn tokens_to_fts5(tokens: &[Token]) -> Result<String, String> {
                 let right = match next {
                     Token::Phrase(p) => format_fts_atom(p, false),
                     Token::Word(w, star) => format_fts_atom(w, *star),
-                    _ => return Err("NEAR operatörü iki terim arasında kullanılmalıdır.".to_string()),
+                    _ => {
+                        return Err("NEAR operatörü iki terim arasında kullanılmalıdır.".to_string())
+                    }
                 };
                 collapsed.push(TokenOrRaw::Raw(format!("NEAR({left} {right}, {dist})")));
                 i += 2;
@@ -656,8 +661,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compiles_anytxt_boolean_syntax() {
-        let q = compile_anytxt_query("work & (documents | data) !temp").unwrap();
+    fn compiles_mimoscan_boolean_syntax() {
+        let q = compile_mimoscan_query("work & (documents | data) !temp").unwrap();
         assert_eq!(
             q.fts_match.as_deref(),
             Some("\"work\" AND ( \"documents\" OR \"data\" ) NOT \"temp\"")
@@ -667,39 +672,42 @@ mod tests {
 
     #[test]
     fn compiles_double_comma_separated_multi_terms_and_keeps_single_comma() {
-        let q = compile_anytxt_query("mesut,, demirci,, bisiklet").unwrap();
+        let q = compile_mimoscan_query("mesut,, demirci,, bisiklet").unwrap();
         assert_eq!(
             q.fts_match.as_deref(),
             Some("( \"mesut\" ) OR ( \"demirci\" ) OR ( \"bisiklet\" )")
         );
         assert_eq!(q.positive_terms, vec!["mesut", "demirci", "bisiklet"]);
 
-        let single = compile_anytxt_query("mesut,demirci").unwrap();
+        let single = compile_mimoscan_query("mesut,demirci").unwrap();
         assert_eq!(single.fts_match.as_deref(), Some("\"mesut,demirci\""));
     }
 
     #[test]
     fn extracts_name_and_path_filters() {
-        let q = compile_anytxt_query("name:rehber path:2019 mesut").unwrap();
+        let q = compile_mimoscan_query("name:rehber path:2019 mesut").unwrap();
         assert_eq!(q.name_filters, vec!["rehber"]);
         assert_eq!(q.path_filters, vec!["2019"]);
         assert_eq!(q.fts_match.as_deref(), Some("\"mesut\""));
 
-        let name_only = compile_anytxt_query("name:\"bisiklet listesi\"").unwrap();
+        let name_only = compile_mimoscan_query("name:\"bisiklet listesi\"").unwrap();
         assert_eq!(name_only.name_filters, vec!["bisiklet listesi"]);
         assert_eq!(name_only.fts_match, None);
     }
 
     #[test]
     fn folds_turkish_dotted_and_dotless_i() {
-        assert_eq!(normalize_turkish_fold("MESUT DEMİRCİ BİÇİCİ"), "mesut demirci bicici");
-        let q = compile_anytxt_query("DEMİRCİ").unwrap();
+        assert_eq!(
+            normalize_turkish_fold("MESUT DEMİRCİ BİÇİCİ"),
+            "mesut demirci bicici"
+        );
+        let q = compile_mimoscan_query("DEMİRCİ").unwrap();
         assert_eq!(q.fts_match.as_deref(), Some("\"demirci\""));
     }
 
     #[test]
     fn compiles_near_and_phrase() {
-        let q = compile_anytxt_query("\"annual report\" NEAR/5 summary").unwrap();
+        let q = compile_mimoscan_query("\"annual report\" NEAR/5 summary").unwrap();
         assert_eq!(
             q.fts_match.as_deref(),
             Some("NEAR(\"annual report\" \"summary\", 5)")
@@ -709,23 +717,23 @@ mod tests {
 
     #[test]
     fn compiles_implicit_and_and_wildcard() {
-        let q = compile_anytxt_query("rust tauri*").unwrap();
+        let q = compile_mimoscan_query("rust tauri*").unwrap();
         assert_eq!(q.fts_match.as_deref(), Some("\"rust\" AND \"tauri\"*"));
     }
 
     #[test]
     fn rejects_leading_not() {
-        assert!(compile_anytxt_query("!temp").is_err());
+        assert!(compile_mimoscan_query("!temp").is_err());
     }
 
     #[test]
     fn compiles_triple_dash_and_triple_bang_nor() {
-        let both = compile_anytxt_query("mesut---demirci").unwrap();
+        let both = compile_mimoscan_query("mesut---demirci").unwrap();
         assert_eq!(both.fts_match.as_deref(), Some("\"mesut\" AND \"demirci\""));
         assert_eq!(both.exclude_fts_match, None);
         assert_eq!(both.positive_terms, vec!["mesut", "demirci"]);
 
-        let neither = compile_anytxt_query("mesut!!!demirci").unwrap();
+        let neither = compile_mimoscan_query("mesut!!!demirci").unwrap();
         assert_eq!(neither.fts_match, None);
         assert_eq!(
             neither.exclude_fts_match.as_deref(),

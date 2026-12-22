@@ -57,7 +57,122 @@ export interface SearchResponse {
   ftsQuery: string;
   parsedTerms: string[];
   queryError?: string | null;
+  cancelled?: boolean;
   categoryCounts: Record<string, number>;
+}
+
+export interface RuleTestResult {
+  path: string;
+  included: boolean;
+  matchedRule: string;
+  reason: string;
+  ext: string;
+  category?: string | null;
+}
+
+export interface SearchProgressEvent {
+  sessionId: string;
+  requestId: number;
+  scanned: number;
+  total: number;
+  matched: number;
+  cancelled: boolean;
+  done: boolean;
+}
+
+export interface IntegrityReport {
+  ok: boolean;
+  messages: string[];
+  dbBytes: number;
+  indexedFiles: number;
+  ftsFiles: number;
+  rawFiles: number;
+  missingFts: number;
+  missingRaw: number;
+  orphanFts: number;
+}
+
+export interface OptimizeResult {
+  beforeBytes: number;
+  afterBytes: number;
+  freedBytes: number;
+  durationMs: number;
+}
+
+export interface BackupResult {
+  path: string;
+  bytes: number;
+  durationMs: number;
+}
+
+export interface BackupInfo {
+  valid: boolean;
+  fileBytes: number;
+  indexedFiles: number;
+  rootCount: number;
+  message: string;
+}
+
+export interface RestoreResult {
+  restoredFiles: number;
+  restoredRoots: number;
+  safetyBackupPath?: string | null;
+  durationMs: number;
+}
+
+export interface RebuildResult {
+  clearedFiles: number;
+  safetyBackupPath?: string | null;
+  syncStarted: boolean;
+  durationMs: number;
+}
+
+export interface SearchSuggestion {
+  text: string;
+  kind: "history" | "saved" | "smart" | "file" | string;
+  detail?: string | null;
+}
+
+export interface SkipReasonCount {
+  reason: string;
+  count: number;
+}
+
+export interface RootPreviewSummary {
+  root: string;
+  scanned: number;
+  newCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  deletedCount: number;
+  skippedCount: number;
+}
+
+export interface ScanPreviewReport {
+  totalRoots: number;
+  totalSeen: number;
+  newCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  deletedCount: number;
+  skippedCount: number;
+  newBytes: number;
+  sampleNew: string[];
+  sampleModified: string[];
+  sampleDeleted: string[];
+  skipReasons: SkipReasonCount[];
+  roots: RootPreviewSummary[];
+  durationMs: number;
+  cancelled: boolean;
+}
+
+export interface ScanPreviewProgress {
+  root: string;
+  scanned: number;
+  totalRoots: number;
+  currentFile: string;
+  running: boolean;
+  message: string;
 }
 
 export interface FragmentHit {
@@ -112,6 +227,21 @@ export interface IndexRoot {
   lastSync?: number | null;
   fileCount: number;
   totalBytes: number;
+}
+
+export interface RollbackResult {
+  cancelled: boolean;
+  removedRoots: number;
+  removedFiles: number;
+}
+
+export interface DriveInfo {
+  letter: string;
+  path: string;
+  label: string;
+  driveType: string;
+  totalBytes: number;
+  freeBytes: number;
 }
 
 export type IndexPhase = "Idle" | "ScanFile" | "ParseFile" | "TextIndex" | "SyncIndex";
@@ -171,9 +301,16 @@ export interface EngineStatus {
 export interface AppSettings {
   maxFileSizeMb: number;
   watchEnabled: boolean;
+  skipSystemDirs: boolean;
+  exclusionProfile: string;
   autoSyncOnStartup: boolean;
   ocrEnabled: boolean;
   ocrEngine: string;
+  ocrLanguage: string;
+  ocrPdfMaxPages: number;
+  ocrPdfPriority: boolean;
+  skipScannedPdfOcr: boolean;
+  uiLanguage: string;
   indexArchives: boolean;
   scheduleMode: "off" | "interval_hours" | "daily_time" | string;
   scheduleIntervalHours: number;

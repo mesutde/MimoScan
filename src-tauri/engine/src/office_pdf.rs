@@ -1,4 +1,5 @@
 use crate::extractor::{repair_turkish_mojibake, ExtractedDocument, ExtractionOutcome};
+use crate::models::OcrConfig;
 use crate::ocr;
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1254;
@@ -8,61 +9,71 @@ use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
-pub fn extract_office_or_pdf(
-    ext: &str,
-    bytes: &[u8],
-    ocr_enabled: bool,
-    ocr_engine: &str,
-) -> ExtractionOutcome {
+pub fn extract_office_or_pdf(ext: &str, bytes: &[u8], ocr: &OcrConfig) -> ExtractionOutcome {
     match ext {
-        "pdf" => extract_pdf(bytes, ocr_enabled, ocr_engine),
+        "pdf" => extract_pdf(bytes, ocr),
         "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "gif" | "webp" => {
-            if !ocr_enabled {
+            if !ocr.enabled {
                 return ExtractionOutcome::Skipped("Resim dosyası (OCR ayarı kapalı)".to_string());
             }
-            match ocr::ocr_image_bytes_with_engine(bytes, ocr_engine) {
+            match ocr::ocr_image_bytes_with_engine(bytes, &ocr.engine, &ocr.language) {
                 Some((txt, enc)) => make_outcome(txt, enc),
                 None => ExtractionOutcome::Skipped(
                     "Resimde OCR ile okunabilir metin bulunamadı".to_string(),
                 ),
             }
         }
-        "docx" | "docm" | "dotx" => extract_docx_outcome(bytes, ocr_enabled, ocr_engine, "DOCX"),
-        "xlsx" | "xlsm" => extract_xlsx_outcome(bytes, ocr_enabled, ocr_engine, "XLSX"),
-        "pptx" | "pptm" => extract_pptx_outcome(bytes, ocr_enabled, ocr_engine, "PPTX"),
-        "wps" | "wpt" => match extract_docx_outcome(bytes, ocr_enabled, ocr_engine, "WPS") {
+        "docx" | "docm" | "dotx" => extract_docx_outcome(bytes, ocr, "DOCX"),
+        "xlsx" | "xlsm" => extract_xlsx_outcome(bytes, ocr, "XLSX"),
+        "pptx" | "pptm" => extract_pptx_outcome(bytes, ocr, "PPTX"),
+        "wps" | "wpt" => match extract_docx_outcome(bytes, ocr, "WPS") {
             ExtractionOutcome::Extracted(d) => ExtractionOutcome::Extracted(d),
             _ => unwrap_or_err(extract_legacy_ole2("doc", bytes), "WPS belgesi okunamadı"),
         },
-        "et" | "ett" => match extract_xlsx_outcome(bytes, ocr_enabled, ocr_engine, "ET") {
+        "et" | "ett" => match extract_xlsx_outcome(bytes, ocr, "ET") {
             ExtractionOutcome::Extracted(d) => ExtractionOutcome::Extracted(d),
             _ => unwrap_or_err(
                 extract_legacy_ole2("xls", bytes),
                 "WPS tablo belgesi okunamadı",
             ),
         },
-        "dps" | "dpt" => match extract_pptx_outcome(bytes, ocr_enabled, ocr_engine, "DPS") {
+        "dps" | "dpt" => match extract_pptx_outcome(bytes, ocr, "DPS") {
             ExtractionOutcome::Extracted(d) => ExtractionOutcome::Extracted(d),
             _ => unwrap_or_err(
                 extract_legacy_ole2("ppt", bytes),
                 "WPS sunum belgesi okunamadı",
             ),
         },
-        "odt" | "ods" | "odp" => unwrap_or_err(extract_odf(bytes), "OpenDocument içeriği okunamadı"),
-        "rtf" => unwrap_or_err(extract_rtf(bytes), "RTF belgesi okunamadı"),
-        "doc" | "xls" | "ppt" => {
-            unwrap_or_err(extract_legacy_ole2(ext, bytes), "Eski Office (OLE2) içeriği okunamadı")
+        "odt" | "ods" | "odp" => {
+            unwrap_or_err(extract_odf(bytes), "OpenDocument içeriği okunamadı")
         }
-        "one" => unwrap_or_err(extract_onenote(bytes), "OneNote belgesinden metin çıkarılamadı"),
+        "rtf" => unwrap_or_err(extract_rtf(bytes), "RTF belgesi okunamadı"),
+        "doc" | "xls" | "ppt" => unwrap_or_err(
+            extract_legacy_ole2(ext, bytes),
+            "Eski Office (OLE2) içeriği okunamadı",
+        ),
+        "one" => unwrap_or_err(
+            extract_onenote(bytes),
+            "OneNote belgesinden metin çıkarılamadı",
+        ),
         "eml" => unwrap_or_err(extract_eml(bytes), "EML e-posta içeriği okunamadı"),
         "epub" => unwrap_or_err(extract_epub(bytes), "EPUB içeriği okunamadı"),
         "mobi" | "azw" | "azw3" => {
             unwrap_or_err(extract_mobi(bytes), "Kindle/MOBI içeriği okunamadı")
         }
-        "chm" => unwrap_or_err(extract_chm(bytes), "CHM yardım dosyasından metin çıkarılamadı"),
-        "djvu" => unwrap_or_err(extract_djvu(bytes), "DjVu dosyasından metin katmanı bulunamadı"),
+        "chm" => unwrap_or_err(
+            extract_chm(bytes),
+            "CHM yardım dosyasından metin çıkarılamadı",
+        ),
+        "djvu" => unwrap_or_err(
+            extract_djvu(bytes),
+            "DjVu dosyasından metin katmanı bulunamadı",
+        ),
         "xmind" => unwrap_or_err(extract_xmind(bytes), "XMind içeriği okunamadı"),
-        "mm" => unwrap_or_err(extract_freemind_xml(bytes), "MindMap (.mm) içeriği okunamadı"),
+        "mm" => unwrap_or_err(
+            extract_freemind_xml(bytes),
+            "MindMap (.mm) içeriği okunamadı",
+        ),
         "mmap" | "emmx" | "eddx" | "lighten" => unwrap_or_err(
             extract_zip_xml_generic(bytes, &ext.to_ascii_uppercase()),
             "Zihin haritası/diyagram içeriği okunamadı",
@@ -108,7 +119,7 @@ fn make_doc(raw: String, encoding: &str) -> Option<ExtractedDocument> {
     })
 }
 
-fn extract_pdf(bytes: &[u8], ocr_enabled: bool, ocr_engine: &str) -> ExtractionOutcome {
+fn extract_pdf(bytes: &[u8], ocr: &OcrConfig) -> ExtractionOutcome {
     // Run pdf-extract inside suppressed panic guard so internal font asserts don't trigger popups
     if let Some(Ok(text)) = ocr::run_catch_unwind(|| pdf_extract::extract_text_from_mem(bytes)) {
         if let Some(doc) = make_doc(text, "PDF") {
@@ -123,19 +134,18 @@ fn extract_pdf(bytes: &[u8], ocr_enabled: bool, ocr_engine: &str) -> ExtractionO
         }
     }
 
-    if ocr_enabled {
-        if let Some((ocr_txt, enc)) = ocr::ocr_pdf_bytes_with_engine(bytes, ocr_engine) {
-            if let Some(doc) = make_doc(ocr_txt, enc) {
-                return ExtractionOutcome::Extracted(doc);
-            }
+    // Metin katmanı olmayan (tamamen resim/taranmış) PDF'ler, genel OCR ayarı kapalı olsa bile
+    // indeksleme sırasında her zaman OCR'dan geçirilir.
+    if let Some((ocr_txt, enc)) =
+        ocr::ocr_pdf_bytes_with_engine(bytes, &ocr.engine, &ocr.language, ocr.pdf_max_pages)
+    {
+        if let Some(doc) = make_doc(ocr_txt, enc) {
+            return ExtractionOutcome::Extracted(doc);
         }
-        return ExtractionOutcome::Error(
-            "PDF metni ve OCR sonucu alınamadı (şifreli veya boş olabilir)".to_string(),
-        );
     }
 
     ExtractionOutcome::Skipped(
-        "PDF metin katmanı yok veya taranmış (OCR ayarı kapalı)".to_string(),
+        "Taranmış PDF: metin katmanı yok ve OCR ile metin çıkarılamadı".to_string(),
     )
 }
 
@@ -175,7 +185,7 @@ fn is_media_image_name(name: &str) -> bool {
 fn ocr_zip_media_images(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     media_names: &[String],
-    ocr_engine: &str,
+    ocr: &OcrConfig,
 ) -> String {
     let mut out = String::new();
     for m in media_names.iter().take(40) {
@@ -185,7 +195,9 @@ fn ocr_zip_media_images(
             }
             let mut img_bytes = Vec::new();
             if entry.read_to_end(&mut img_bytes).is_ok() {
-                if let Some((txt, _)) = ocr::ocr_image_bytes_with_engine(&img_bytes, ocr_engine) {
+                if let Some((txt, _)) =
+                    ocr::ocr_image_bytes_with_engine(&img_bytes, &ocr.engine, &ocr.language)
+                {
                     if !txt.trim().is_empty() {
                         if !out.is_empty() {
                             out.push('\n');
@@ -199,19 +211,16 @@ fn ocr_zip_media_images(
     out
 }
 
-fn extract_docx_outcome(
-    bytes: &[u8],
-    ocr_enabled: bool,
-    ocr_engine: &str,
-    label: &str,
-) -> ExtractionOutcome {
+fn extract_docx_outcome(bytes: &[u8], ocr: &OcrConfig, label: &str) -> ExtractionOutcome {
     let cursor = Cursor::new(bytes);
     let Ok(mut archive) = ZipArchive::new(cursor) else {
         // Might be legacy OLE2 .doc disguised with .docx extension
         if let Some(doc) = extract_legacy_ole2("doc", bytes) {
             return ExtractionOutcome::Extracted(doc);
         }
-        return ExtractionOutcome::Error(format!("{label} arşivi açılamadı (bozuk veya şifreli olabilir)"));
+        return ExtractionOutcome::Error(format!(
+            "{label} arşivi açılamadı (bozuk veya şifreli olabilir)"
+        ));
     };
 
     let mut xml_names: Vec<String> = Vec::new();
@@ -263,8 +272,8 @@ fn extract_docx_outcome(
     let mut used_ocr = false;
 
     if !media_names.is_empty() {
-        if ocr_enabled {
-            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr_engine);
+        if ocr.enabled {
+            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr);
             if !media_txt.is_empty() {
                 used_ocr = true;
                 if !out.is_empty() {
@@ -290,7 +299,9 @@ fn extract_docx_outcome(
 
     match make_doc(out, &enc) {
         Some(d) => ExtractionOutcome::Extracted(d),
-        None => ExtractionOutcome::Skipped(format!("{label} belgesinde okunabilir metin bulunamadı")),
+        None => {
+            ExtractionOutcome::Skipped(format!("{label} belgesinde okunabilir metin bulunamadı"))
+        }
     }
 }
 
@@ -338,25 +349,23 @@ fn parse_word_xml(xml: &str) -> String {
     out
 }
 
-fn extract_xlsx_outcome(
-    bytes: &[u8],
-    ocr_enabled: bool,
-    ocr_engine: &str,
-    label: &str,
-) -> ExtractionOutcome {
+fn extract_xlsx_outcome(bytes: &[u8], ocr: &OcrConfig, label: &str) -> ExtractionOutcome {
     let cursor = Cursor::new(bytes);
     let Ok(mut archive) = ZipArchive::new(cursor) else {
         if let Some(doc) = extract_legacy_ole2("xls", bytes) {
             return ExtractionOutcome::Extracted(doc);
         }
-        return ExtractionOutcome::Error(format!("{label} arşivi açılamadı (bozuk veya şifreli olabilir)"));
+        return ExtractionOutcome::Error(format!(
+            "{label} arşivi açılamadı (bozuk veya şifreli olabilir)"
+        ));
     };
 
-    let shared_strings = if let Some(xml) = read_zip_entry_lossy(&mut archive, "xl/sharedStrings.xml") {
-        parse_xlsx_shared_strings(&xml)
-    } else {
-        Vec::new()
-    };
+    let shared_strings =
+        if let Some(xml) = read_zip_entry_lossy(&mut archive, "xl/sharedStrings.xml") {
+            parse_xlsx_shared_strings(&xml)
+        } else {
+            Vec::new()
+        };
 
     let mut sheet_names: Vec<String> = Vec::new();
     let mut media_names: Vec<String> = Vec::new();
@@ -390,8 +399,8 @@ fn extract_xlsx_outcome(
     let had_xml_text = !out.trim().is_empty();
     let mut used_ocr = false;
     if !media_names.is_empty() {
-        if ocr_enabled {
-            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr_engine);
+        if ocr.enabled {
+            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr);
             if !media_txt.is_empty() {
                 used_ocr = true;
                 if !out.is_empty() {
@@ -523,11 +532,9 @@ fn parse_xlsx_sheet(xml: &str, shared: &[String]) -> String {
                             row_cells.push(resolved);
                         }
                     }
-                    b"row" => {
-                        if !row_cells.is_empty() {
-                            out.push_str(&row_cells.join("\t"));
-                            out.push('\n');
-                        }
+                    b"row" if !row_cells.is_empty() => {
+                        out.push_str(&row_cells.join("\t"));
+                        out.push('\n');
                     }
                     _ => {}
                 }
@@ -539,18 +546,15 @@ fn parse_xlsx_sheet(xml: &str, shared: &[String]) -> String {
     out
 }
 
-fn extract_pptx_outcome(
-    bytes: &[u8],
-    ocr_enabled: bool,
-    ocr_engine: &str,
-    label: &str,
-) -> ExtractionOutcome {
+fn extract_pptx_outcome(bytes: &[u8], ocr: &OcrConfig, label: &str) -> ExtractionOutcome {
     let cursor = Cursor::new(bytes);
     let Ok(mut archive) = ZipArchive::new(cursor) else {
         if let Some(doc) = extract_legacy_ole2("ppt", bytes) {
             return ExtractionOutcome::Extracted(doc);
         }
-        return ExtractionOutcome::Error(format!("{label} arşivi açılamadı (bozuk veya şifreli olabilir)"));
+        return ExtractionOutcome::Error(format!(
+            "{label} arşivi açılamadı (bozuk veya şifreli olabilir)"
+        ));
     };
 
     let mut slide_names: Vec<String> = Vec::new();
@@ -599,8 +603,8 @@ fn extract_pptx_outcome(
     let had_xml_text = !out.trim().is_empty();
     let mut used_ocr = false;
     if !media_names.is_empty() {
-        if ocr_enabled {
-            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr_engine);
+        if ocr.enabled {
+            let media_txt = ocr_zip_media_images(&mut archive, &media_names, ocr);
             if !media_txt.is_empty() {
                 used_ocr = true;
                 if !out.is_empty() {
@@ -761,7 +765,7 @@ fn extract_rtf(bytes: &[u8]) -> Option<ExtractedDocument> {
                     if skip_depth.is_none() && skip_chars == 0 {
                         out.push(next as char);
                     } else if skip_chars > 0 {
-                        skip_chars -= 1;
+                        skip_chars = skip_chars.saturating_sub(1);
                     }
                     i += 1;
                 } else if next == b'\'' && i + 2 < bytes.len() {
@@ -1039,7 +1043,11 @@ fn extract_mime_boundary(ct: &str) -> Option<String> {
 
 fn decode_bytes_turkish_smart(charset_hint: &str, bytes: &[u8]) -> String {
     let lower = charset_hint.to_ascii_lowercase();
-    if lower.contains("8859-9") || lower.contains("1254") || lower.contains("latin5") || lower.contains("turkish") {
+    if lower.contains("8859-9")
+        || lower.contains("1254")
+        || lower.contains("latin5")
+        || lower.contains("turkish")
+    {
         return WINDOWS_1254.decode(bytes).0.into_owned();
     }
     match std::str::from_utf8(bytes) {
@@ -1196,7 +1204,11 @@ fn extract_mobi(bytes: &[u8]) -> Option<ExtractedDocument> {
                 offsets.push(off);
             }
             let rec0_start = offsets[0];
-            let rec0_end = offsets.get(1).copied().unwrap_or(bytes.len()).min(bytes.len());
+            let rec0_end = offsets
+                .get(1)
+                .copied()
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
             if rec0_start + 10 <= rec0_end {
                 let compression = u16::from_be_bytes([bytes[rec0_start], bytes[rec0_start + 1]]);
                 let text_rec_count =
@@ -1363,7 +1375,10 @@ fn extract_zip_xml_generic(bytes: &[u8], label: &str) -> Option<ExtractedDocumen
             let mut raw = String::new();
             if entry.read_to_string(&mut raw).is_ok() {
                 let extracted = if name.ends_with(".xml") {
-                    extract_xml_text_and_attrs(&raw, &["text", "Text", "TEXT", "Title", "PlainText", "Label"])
+                    extract_xml_text_and_attrs(
+                        &raw,
+                        &["text", "Text", "TEXT", "Title", "PlainText", "Label"],
+                    )
                 } else {
                     raw
                 };
@@ -1601,7 +1616,21 @@ fn strip_html_tags(html: &str) -> String {
                 in_script_or_style = false;
             } else if matches!(
                 tag_name,
-                "p" | "/p" | "br" | "br/" | "div" | "/div" | "li" | "/li" | "tr" | "/tr" | "h1" | "h2" | "h3" | "/h1" | "/h2" | "/h3"
+                "p" | "/p"
+                    | "br"
+                    | "br/"
+                    | "div"
+                    | "/div"
+                    | "li"
+                    | "/li"
+                    | "tr"
+                    | "/tr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "/h1"
+                    | "/h2"
+                    | "/h3"
             ) && !out.ends_with('\n')
             {
                 out.push('\n');
@@ -1648,7 +1677,10 @@ fn decode_html_entities(input: &str) -> String {
         if let Some(semi) = after.find(';') {
             if semi <= 8 {
                 let code_str = &after[..semi];
-                let code_opt = if let Some(hex) = code_str.strip_prefix('x').or_else(|| code_str.strip_prefix('X')) {
+                let code_opt = if let Some(hex) = code_str
+                    .strip_prefix('x')
+                    .or_else(|| code_str.strip_prefix('X'))
+                {
                     u32::from_str_radix(hex, 16).ok()
                 } else {
                     code_str.parse::<u32>().ok()
@@ -1681,7 +1713,8 @@ fn extract_utf8_runs(bytes: &[u8], min_chars: usize) -> String {
                     if is_coherent_text_char(ch) {
                         cur.push(ch);
                     } else {
-                        if cur.chars().count() >= min_chars && cur.chars().any(|c| c.is_alphabetic())
+                        if cur.chars().count() >= min_chars
+                            && cur.chars().any(|c| c.is_alphabetic())
                         {
                             out.push_str(cur.trim());
                             out.push('\n');
@@ -1771,11 +1804,7 @@ fn extract_win1254_runs(bytes: &[u8], min_chars: usize) -> String {
         if is_win1254_text_byte(b) {
             run.push(b);
         } else {
-            if run.len() >= min_chars
-                && run
-                    .iter()
-                    .any(|c| c.is_ascii_alphabetic() || *c >= 0xC0)
-            {
+            if run.len() >= min_chars && run.iter().any(|c| c.is_ascii_alphabetic() || *c >= 0xC0) {
                 let (decoded, _, _) = WINDOWS_1254.decode(&run);
                 out.push_str(decoded.trim());
                 out.push('\n');
@@ -1783,11 +1812,7 @@ fn extract_win1254_runs(bytes: &[u8], min_chars: usize) -> String {
             run.clear();
         }
     }
-    if run.len() >= min_chars
-        && run
-            .iter()
-            .any(|c| c.is_ascii_alphabetic() || *c >= 0xC0)
-    {
+    if run.len() >= min_chars && run.iter().any(|c| c.is_ascii_alphabetic() || *c >= 0xC0) {
         let (decoded, _, _) = WINDOWS_1254.decode(&run);
         out.push_str(decoded.trim());
         out.push('\n');
@@ -1851,7 +1876,7 @@ mod tests {
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Merhaba Word belgesi</w:t></w:r></w:p></w:body></w:document>"#,
         )]);
         let ExtractionOutcome::Extracted(doc) =
-            extract_office_or_pdf("docx", &docx, false, "auto")
+            extract_office_or_pdf("docx", &docx, &OcrConfig::off())
         else {
             panic!("docx failed");
         };
@@ -1868,7 +1893,7 @@ mod tests {
             ),
         ]);
         let ExtractionOutcome::Extracted(xls_doc) =
-            extract_office_or_pdf("xlsx", &xlsx, false, "auto")
+            extract_office_or_pdf("xlsx", &xlsx, &OcrConfig::off())
         else {
             panic!("xlsx failed");
         };
@@ -1879,7 +1904,7 @@ mod tests {
             r#"<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Sunum Başlığı</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
         )]);
         let ExtractionOutcome::Extracted(ppt_doc) =
-            extract_office_or_pdf("pptx", &pptx, false, "auto")
+            extract_office_or_pdf("pptx", &pptx, &OcrConfig::off())
         else {
             panic!("pptx failed");
         };
@@ -1890,7 +1915,7 @@ mod tests {
     fn extracts_eml_epub_xmind_mm_ofd_ziw() {
         let eml = b"From: ali@example.com\r\nSubject: =?UTF-8?B?VGVzdCBNZXNhasSx?=\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nMerhaba e-posta metni";
         let ExtractionOutcome::Extracted(eml_doc) =
-            extract_office_or_pdf("eml", eml, false, "auto")
+            extract_office_or_pdf("eml", eml, &OcrConfig::off())
         else {
             panic!("eml failed");
         };
@@ -1902,7 +1927,7 @@ mod tests {
             "<html><body><h1>Bölüm 1</h1><p>eKitap arama testi</p></body></html>",
         )]);
         let ExtractionOutcome::Extracted(ep) =
-            extract_office_or_pdf("epub", &epub, false, "auto")
+            extract_office_or_pdf("epub", &epub, &OcrConfig::off())
         else {
             panic!("epub failed");
         };
@@ -1913,15 +1938,17 @@ mod tests {
             r#"[{"id":"1","title":"Ana Konu","children":{"attached":[{"title":"Alt Fikir"}]}}]"#,
         )]);
         let ExtractionOutcome::Extracted(xm) =
-            extract_office_or_pdf("xmind", &xmind, false, "auto")
+            extract_office_or_pdf("xmind", &xmind, &OcrConfig::off())
         else {
             panic!("xmind failed");
         };
         assert!(xm.text.contains("Alt Fikir"));
 
-        let mm = r#"<map version="1.0.1"><node TEXT="Zihin Haritası"><node TEXT="Detay"/></node></map>"#.as_bytes();
+        let mm =
+            r#"<map version="1.0.1"><node TEXT="Zihin Haritası"><node TEXT="Detay"/></node></map>"#
+                .as_bytes();
         let ExtractionOutcome::Extracted(mm_doc) =
-            extract_office_or_pdf("mm", mm, false, "auto")
+            extract_office_or_pdf("mm", mm, &OcrConfig::off())
         else {
             panic!("mm failed");
         };
@@ -1932,7 +1959,7 @@ mod tests {
             r#"<ofd:Page><ofd:Content><ofd:Layer><ofd:TextObject><ofd:TextCode>OFD belge metni</ofd:TextCode></ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>"#,
         )]);
         let ExtractionOutcome::Extracted(ofd_doc) =
-            extract_office_or_pdf("ofd", &ofd, false, "auto")
+            extract_office_or_pdf("ofd", &ofd, &OcrConfig::off())
         else {
             panic!("ofd failed");
         };
@@ -1940,7 +1967,7 @@ mod tests {
 
         let ziw = make_zip(&[("index.html", "<html><body>WizNote notu</body></html>")]);
         let ExtractionOutcome::Extracted(ziw_doc) =
-            extract_office_or_pdf("ziw", &ziw, false, "auto")
+            extract_office_or_pdf("ziw", &ziw, &OcrConfig::off())
         else {
             panic!("ziw failed");
         };
@@ -1952,7 +1979,7 @@ mod tests {
 Giresun Adliyesi Cumhuriyet Başsavcılığı]]></content></template>"#,
         )]);
         let ExtractionOutcome::Extracted(udf_doc) =
-            extract_office_or_pdf("udf", &udf, false, "auto")
+            extract_office_or_pdf("udf", &udf, &OcrConfig::off())
         else {
             panic!("udf zip failed");
         };
@@ -1970,7 +1997,7 @@ Giresun Adliyesi Cumhuriyet Başsavcılığı]]></content></template>"#,
         pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
         let off3 = pdf.len();
         pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n");
-        let stream = b"BT /F1 12 Tf 72 720 Td (Anytext PDF Search) Tj ET";
+        let stream = b"BT /F1 12 Tf 72 720 Td (MimoScan PDF Search) Tj ET";
         let off4 = pdf.len();
         pdf.extend_from_slice(
             format!("4 0 obj\n<< /Length {} >>\nstream\n", stream.len()).as_bytes(),
@@ -1994,10 +2021,10 @@ Giresun Adliyesi Cumhuriyet Başsavcılığı]]></content></template>"#,
         );
 
         let ExtractionOutcome::Extracted(doc) =
-            extract_office_or_pdf("pdf", &pdf, false, "auto")
+            extract_office_or_pdf("pdf", &pdf, &OcrConfig::off())
         else {
             panic!("pdf failed");
         };
-        assert!(doc.text.contains("Anytext PDF Search"));
+        assert!(doc.text.contains("MimoScan PDF Search"));
     }
 }

@@ -1,10 +1,11 @@
 use crate::models::{
     AppSettings, CategoryCount, FileAuditEntry, FragmentHit, GetFragmentResponse, IndexRoot,
-    IndexStatsReport, RawTextResponse, ReasonCount, SavedSearch, SearchHistoryItem, SearchRequest,
-    SearchResponse, SearchResultRecord, SelectionSpan, TextWindowResponse,
+    IndexStatsReport, RawTextResponse, ReasonCount, SavedSearch, SearchHistoryItem,
+    SearchProgressEvent, SearchRequest, SearchResponse, SearchResultRecord, SearchSuggestion,
+    SelectionSpan, TextWindowResponse,
 };
 use crate::query::{
-    compile_anytxt_query, compile_comprehensive_prefix_query, fold_with_utf16_map,
+    compile_comprehensive_prefix_query, compile_mimoscan_query, fold_with_utf16_map,
     normalize_turkish_fold,
 };
 use crate::smart_patterns::{find_smart_matches_in_line, parse_smart_query, SmartPatternKind};
@@ -14,11 +15,15 @@ use rusqlite::{params, types::Value, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const MARK_START: &str = "[[H]]";
 const MARK_END: &str = "[[/H]]";
+
+pub mod maintenance;
+mod roots;
 const MAX_PREVIEW_CHARS: usize = 150_000;
 const LARGE_BLOB_SNIPPET_SKIP_BYTES: i64 = 512 * 1024;
 
@@ -53,9 +58,42 @@ pub struct ExistingAuditMeta {
     pub ocr_used: bool,
 }
 
+pub type SearchProgressCallback = Arc<dyn Fn(SearchProgressEvent) + Send + Sync>;
+
 pub struct IndexDb {
     conn: Mutex<Connection>,
     db_path: PathBuf,
+    search_cancel_epoch: AtomicU64,
+    search_progress_cb: Mutex<Option<SearchProgressCallback>>,
+}
+
+impl IndexDb {
+    pub fn set_search_progress_callback(&self, cb: SearchProgressCallback) {
+        if let Ok(mut guard) = self.search_progress_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn emit_search_progress(&self, ev: SearchProgressEvent) {
+        if let Ok(guard) = self.search_progress_cb.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(ev);
+            }
+        }
+    }
+
+    /// Devam eden tüm aramaları (epoch değişimiyle) iptal sinyali gönderir.
+    pub fn cancel_active_searches(&self) {
+        self.search_cancel_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn search_epoch(&self) -> u64 {
+        self.search_cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    fn is_search_cancelled(&self, epoch: u64) -> bool {
+        self.search_cancel_epoch.load(Ordering::SeqCst) != epoch
+    }
 }
 
 fn compress_zstd(text: &str) -> Vec<u8> {
@@ -193,10 +231,9 @@ fn build_comprehensive_fts_text(name: &str, text: &str) -> String {
     out.push(' ');
     out.push_str(&split_name);
     out.push('\n');
-    if !camel_sample.is_empty() && sample_limit < text.len() {
-        out.push_str(&camel_sample);
-        out.push('\n');
-    } else if sample_limit == text.len() && camel_sample != normalize_turkish_fold(text) {
+    let push_camel = (!camel_sample.is_empty() && sample_limit < text.len())
+        || (sample_limit == text.len() && camel_sample != normalize_turkish_fold(text));
+    if push_camel {
         out.push_str(&camel_sample);
         out.push('\n');
     }
@@ -211,8 +248,8 @@ impl IndexDb {
                 .map_err(|e| format!("İndeks klasörü oluşturulamadı: {e}"))?;
         }
 
-        let mut conn = Connection::open(&db_path)
-            .map_err(|e| format!("SQLite veritabanı açılamadı: {e}"))?;
+        let mut conn =
+            Connection::open(&db_path).map_err(|e| format!("SQLite veritabanı açılamadı: {e}"))?;
 
         let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
 
@@ -305,6 +342,8 @@ impl IndexDb {
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
+            search_cancel_epoch: AtomicU64::new(0),
+            search_progress_cb: Mutex::new(None),
         })
     }
 
@@ -493,7 +532,16 @@ impl IndexDb {
                     parsed.excluded_exts.retain(|e| {
                         !matches!(
                             e.to_ascii_lowercase().as_str(),
-                            "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "zip" | "7z" | "rar"
+                            "pdf"
+                                | "png"
+                                | "jpg"
+                                | "jpeg"
+                                | "gif"
+                                | "webp"
+                                | "bmp"
+                                | "zip"
+                                | "7z"
+                                | "rar"
                         )
                     });
                     if parsed.max_file_size_mb < 50 {
@@ -565,7 +613,11 @@ impl IndexDb {
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
                         .query_map([], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                            ))
                         })
                         .map_err(|e| e.to_string())?;
                     rows.filter_map(Result::ok).collect()
@@ -688,237 +740,6 @@ impl IndexDb {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
-    }
-
-    pub fn list_roots(&self) -> Result<Vec<IndexRoot>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT id, path, enabled, last_sync FROM index_roots ORDER BY id ASC")
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, Option<i64>>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut roots = Vec::new();
-        for item in rows {
-            let (id, path, enabled, last_sync) = item.map_err(|e| e.to_string())?;
-            let prefix_like = format!("{}%", escape_like(&normalize_dir_prefix(&path)));
-            let exact_path = path.trim_end_matches(['\\', '/']).to_string();
-            let (file_count, total_bytes): (i64, i64) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files
-                     WHERE path LIKE ?1 ESCAPE '^' OR dir = ?2 COLLATE NOCASE",
-                    params![prefix_like, exact_path],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap_or((0, 0));
-
-            roots.push(IndexRoot {
-                id,
-                path,
-                enabled,
-                last_sync,
-                file_count,
-                total_bytes,
-            });
-        }
-        Ok(roots)
-    }
-
-    pub fn add_root(&self, path: &str) -> Result<IndexRoot, String> {
-        let normalized = normalize_root_path(path);
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO index_roots(path, enabled) VALUES (?1, 1)
-             ON CONFLICT(path) DO UPDATE SET enabled = 1",
-            params![normalized],
-        )
-        .map_err(|e| e.to_string())?;
-
-        let (id, p, enabled, last_sync): (i64, String, i64, Option<i64>) = conn
-            .query_row(
-                "SELECT id, path, enabled, last_sync FROM index_roots WHERE path = ?1 COLLATE NOCASE",
-                params![normalized],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .map_err(|e| e.to_string())?;
-
-        Ok(IndexRoot {
-            id,
-            path: p,
-            enabled: enabled != 0,
-            last_sync,
-            file_count: 0,
-            total_bytes: 0,
-        })
-    }
-
-    pub fn toggle_root(&self, id: i64, enabled: bool) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE index_roots SET enabled = ?1 WHERE id = ?2",
-            params![if enabled { 1 } else { 0 }, id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn remove_root(&self, id: i64) -> Result<usize, String> {
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let path: Option<String> = conn
-            .query_row(
-                "SELECT path FROM index_roots WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-
-        let Some(root_path) = path else {
-            return Ok(0);
-        };
-
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let prefix_like = format!("{}%", escape_like(&normalize_dir_prefix(&root_path)));
-        let exact_dir = root_path.trim_end_matches(['\\', '/']).to_string();
-
-        let fids: Vec<i64> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT fid FROM files WHERE path LIKE ?1 ESCAPE '^' OR dir = ?2 COLLATE NOCASE",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![prefix_like, exact_dir], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            rows.filter_map(Result::ok).collect()
-        };
-
-        for fid in &fids {
-            tx.execute("DELETE FROM files_dic WHERE rowid = ?1", params![fid])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM files_raw WHERE fid = ?1", params![fid])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM files WHERE fid = ?1", params![fid])
-                .map_err(|e| e.to_string())?;
-        }
-
-        tx.execute(
-            "DELETE FROM file_audit WHERE path LIKE ?1 ESCAPE '^'",
-            params![prefix_like],
-        )
-        .map_err(|e| e.to_string())?;
-
-        tx.execute("DELETE FROM index_roots WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(fids.len())
-    }
-
-    pub fn mark_root_synced(&self, root_path: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let now = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            "UPDATE index_roots SET last_sync = ?1 WHERE path = ?2 COLLATE NOCASE",
-            params![now, normalize_root_path(root_path)],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn snapshot_root_files(
-        &self,
-        root_path: &str,
-    ) -> Result<HashMap<String, ExistingFileMeta>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let prefix_like = format!("{}%", escape_like(&normalize_dir_prefix(root_path)));
-        let exact_dir = root_path.trim_end_matches(['\\', '/']).to_string();
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT fid, path, last_modify, size FROM files
-                 WHERE path LIKE ?1 ESCAPE '^' OR dir = ?2 COLLATE NOCASE",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![prefix_like, exact_dir], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)? as u64,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut map = HashMap::new();
-        for row in rows {
-            let (fid, path, last_modify, size) = row.map_err(|e| e.to_string())?;
-            map.insert(
-                path.to_lowercase(),
-                ExistingFileMeta {
-                    fid,
-                    last_modify,
-                    size,
-                },
-            );
-        }
-        Ok(map)
-    }
-
-    pub fn snapshot_root_audit(
-        &self,
-        root_path: &str,
-    ) -> Result<HashMap<String, ExistingAuditMeta>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let prefix_like = format!("{}%", escape_like(&normalize_dir_prefix(root_path)));
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT path, status, reason, size, last_modify, ocr_used
-                 FROM file_audit
-                 WHERE path LIKE ?1 ESCAPE '^'",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![prefix_like], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)? as u64,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)? != 0,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut map = HashMap::new();
-        for row in rows {
-            let (path, status, reason, size, last_modify, ocr_used) =
-                row.map_err(|e| e.to_string())?;
-            map.insert(
-                path.to_lowercase(),
-                ExistingAuditMeta {
-                    status,
-                    reason,
-                    size,
-                    last_modify,
-                    ocr_used,
-                },
-            );
-        }
-        Ok(map)
     }
 
     pub fn get_file_path_by_fid(&self, fid_str: &str) -> Result<String, String> {
@@ -1129,11 +950,9 @@ impl IndexDb {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         for fid in fids {
             if let Ok(Some(path)) = tx
-                .query_row(
-                    "SELECT path FROM files WHERE fid = ?1",
-                    params![fid],
-                    |r| r.get::<_, String>(0),
-                )
+                .query_row("SELECT path FROM files WHERE fid = ?1", params![fid], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()
             {
                 let _ = tx.execute(
@@ -1351,7 +1170,7 @@ impl IndexDb {
             }
         }
 
-        let compiled = match compile_anytxt_query(&req.query) {
+        let compiled = match compile_mimoscan_query(&req.query) {
             Ok(c) => c,
             Err(err) => {
                 return Ok(SearchResponse {
@@ -1363,6 +1182,7 @@ impl IndexDb {
                     fts_query: String::new(),
                     parsed_terms: Vec::new(),
                     query_error: Some(err),
+                    cancelled: false,
                     category_counts: HashMap::new(),
                 });
             }
@@ -1394,11 +1214,8 @@ impl IndexDb {
                         self.run_fts_compiled(&broad_req, prefix_compiled, started, false)
                     {
                         if broad_resp.total_hits > exact_resp.total_hits {
-                            let existing_fids: std::collections::HashSet<String> = exact_resp
-                                .records
-                                .iter()
-                                .map(|r| r.fid.clone())
-                                .collect();
+                            let existing_fids: std::collections::HashSet<String> =
+                                exact_resp.records.iter().map(|r| r.fid.clone()).collect();
                             let extra: Vec<SearchResultRecord> = broad_resp
                                 .records
                                 .into_iter()
@@ -1683,7 +1500,10 @@ impl IndexDb {
                         records: Vec::new(),
                         fts_query: compiled.fts_match.unwrap_or_default(),
                         parsed_terms: compiled.positive_terms,
-                        query_error: Some(format!("Sorgu sözdizimi SQLite FTS5 ile ayrıştırılamadı: {msg}")),
+                        query_error: Some(format!(
+                            "Sorgu sözdizimi SQLite FTS5 ile ayrıştırılamadı: {msg}"
+                        )),
+                        cancelled: false,
                         category_counts: HashMap::new(),
                     });
                 }
@@ -1744,6 +1564,7 @@ impl IndexDb {
             fts_query: display_query,
             parsed_terms: compiled.positive_terms,
             query_error: None,
+            cancelled: false,
             category_counts,
         })
     }
@@ -1766,12 +1587,14 @@ impl IndexDb {
                 fts_query: String::new(),
                 parsed_terms: Vec::new(),
                 query_error: Some("Arama sorgusu boş olamaz.".to_string()),
+                cancelled: false,
                 category_counts: HashMap::new(),
             });
         }
 
         let pat = format!("%{}%", escape_like(q));
-        let mut base_clauses = vec!["(f.name LIKE ?1 ESCAPE '^' OR f.path LIKE ?1 ESCAPE '^')".to_string()];
+        let mut base_clauses =
+            vec!["(f.name LIKE ?1 ESCAPE '^' OR f.path LIKE ?1 ESCAPE '^')".to_string()];
         let mut base_binds = vec![Value::Text(pat)];
         append_metadata_filters(req, &mut base_clauses, &mut base_binds);
 
@@ -1886,6 +1709,7 @@ impl IndexDb {
             fts_query: format!("NAME/PATH: {q}"),
             parsed_terms: vec![q.to_string()],
             query_error: None,
+            cancelled: false,
             category_counts,
         })
     }
@@ -1909,6 +1733,7 @@ impl IndexDb {
                 fts_query: String::new(),
                 parsed_terms: Vec::new(),
                 query_error: Some("Regex deseni boş olamaz.".to_string()),
+                cancelled: false,
                 category_counts: HashMap::new(),
             });
         }
@@ -1925,6 +1750,7 @@ impl IndexDb {
                     fts_query: format!("REGEX: /{pattern}/i"),
                     parsed_terms: Vec::new(),
                     query_error: Some(format!("Geçersiz Regex deseni: {e}")),
+                    cancelled: false,
                     category_counts: HashMap::new(),
                 });
             }
@@ -1942,6 +1768,34 @@ impl IndexDb {
              WHERE {where_sql}"
         );
 
+        let epoch = self.search_epoch();
+        let mut cancelled = false;
+        let total_files: usize = self
+            .with_read_conn(|conn| {
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM files f JOIN files_raw r ON r.fid = f.fid WHERE {where_sql}"
+                );
+                conn.query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(base_binds.iter()),
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0);
+
+        self.emit_search_progress(SearchProgressEvent {
+            session_id: session_id.clone(),
+            request_id,
+            scanned: 0,
+            total: total_files,
+            matched: 0,
+            cancelled: false,
+            done: false,
+        });
+
+        let mut scanned = 0usize;
         let (category_counts, mut all_matched) = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -1970,12 +1824,34 @@ impl IndexDb {
                 .filter(|s| !s.is_empty() && *s != "all");
 
             for item in rows {
-                let (fid, last_modify, size, file, name, dir, ext, category, line_count, created_at_db, zstd_blob) =
-                    item.map_err(|e| e.to_string())?;
+                if self.is_search_cancelled(epoch) {
+                    cancelled = true;
+                    break;
+                }
+                let (
+                    fid,
+                    last_modify,
+                    size,
+                    file,
+                    name,
+                    dir,
+                    ext,
+                    category,
+                    line_count,
+                    created_at_db,
+                    zstd_blob,
+                ) = item.map_err(|e| e.to_string())?;
+                scanned += 1;
 
                 let mut match_count = 0usize;
                 let mut first_line: Option<(String, usize)> = None;
+                let mut line_checks = 0usize;
                 decode_zstd_lines_early(&zstd_blob, |_line_idx, line| {
+                    line_checks += 1;
+                    if line_checks.is_multiple_of(64) && self.is_search_cancelled(epoch) {
+                        cancelled = true;
+                        return false;
+                    }
                     for m in re.find_iter(line) {
                         if first_line.is_none() {
                             first_line = Some((line.to_string(), m.start()));
@@ -1987,6 +1863,20 @@ impl IndexDb {
                     }
                     true
                 });
+                if cancelled {
+                    break;
+                }
+                if scanned == 1 || scanned.is_multiple_of(8) || scanned == total_files {
+                    self.emit_search_progress(SearchProgressEvent {
+                        session_id: session_id.clone(),
+                        request_id,
+                        scanned,
+                        total: total_files.max(scanned),
+                        matched: all_matched.len(),
+                        cancelled: false,
+                        done: false,
+                    });
+                }
                 if match_count == 0 {
                     continue;
                 }
@@ -2032,6 +1922,17 @@ impl IndexDb {
             Ok((category_counts, all_matched))
         })?;
 
+        self.emit_search_progress(SearchProgressEvent {
+            session_id: session_id.clone(),
+            request_id,
+            scanned,
+            total: total_files.max(scanned),
+            matched: all_matched.len(),
+            cancelled,
+            done: true,
+        });
+
+        #[allow(clippy::unnecessary_sort_by)]
         match req.sort_by.as_deref() {
             Some("mtime_desc") => all_matched.sort_by(|a, b| b.last_modify.cmp(&a.last_modify)),
             Some("mtime_asc") => all_matched.sort_by(|a, b| a.last_modify.cmp(&b.last_modify)),
@@ -2073,6 +1974,7 @@ impl IndexDb {
             fts_query: format!("REGEX: /{pattern}/i"),
             parsed_terms: vec![pattern.to_string()],
             query_error: None,
+            cancelled,
             category_counts,
         })
     }
@@ -2096,7 +1998,7 @@ impl IndexDb {
 
         if !extra_terms.is_empty() {
             let safe_query = extra_terms.join(" ");
-            if let Ok(c) = compile_anytxt_query(&safe_query) {
+            if let Ok(c) = compile_mimoscan_query(&safe_query) {
                 if let Some(ref fts) = c.fts_match {
                     let idx = base_binds.len() + 1;
                     base_clauses.push(format!(
@@ -2230,6 +2132,7 @@ impl IndexDb {
             Ok((category_counts, all_matched))
         })?;
 
+        #[allow(clippy::unnecessary_sort_by)]
         match req.sort_by.as_deref() {
             Some("mtime_desc") => all_matched.sort_by(|a, b| b.last_modify.cmp(&a.last_modify)),
             Some("mtime_asc") => all_matched.sort_by(|a, b| a.last_modify.cmp(&b.last_modify)),
@@ -2274,6 +2177,7 @@ impl IndexDb {
             fts_query: format!("AKILLI: {} ({})", kind.token(), kind.display_label()),
             parsed_terms: terms,
             query_error: None,
+            cancelled: false,
             category_counts,
         })
     }
@@ -2306,7 +2210,7 @@ impl IndexDb {
             if let Some((kind, _)) = parse_smart_query(query) {
                 scan_zstd_fragments_smart(&zstd_blob, kind, max_hits)
             } else {
-                let terms = match compile_anytxt_query(query) {
+                let terms = match compile_mimoscan_query(query) {
                     Ok(c) => c.positive_terms,
                     Err(_) => query
                         .split_whitespace()
@@ -2316,7 +2220,10 @@ impl IndexDb {
                 };
                 scan_zstd_fragments(&zstd_blob, &terms, max_hits)
             }
-        } else if let Ok(re) = RegexBuilder::new(query.trim()).case_insensitive(true).build() {
+        } else if let Ok(re) = RegexBuilder::new(query.trim())
+            .case_insensitive(true)
+            .build()
+        {
             scan_zstd_fragments_regex(&zstd_blob, &re, max_hits)
         } else {
             (Vec::new(), 0)
@@ -2470,7 +2377,7 @@ impl IndexDb {
         use_regex: bool,
     ) -> Result<String, String> {
         let mut out = format!(
-            "Anytext Matching Snippets Report for '{}'\nFiles: {}\n========================================\n\n",
+            "MimoScan Matching Snippets Report for '{}'\nFiles: {}\n========================================\n\n",
             query,
             fids.len()
         );
@@ -2486,6 +2393,133 @@ impl IndexDb {
                 out.push('\n');
             }
         }
+        Ok(out)
+    }
+
+    pub fn get_search_suggestions(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchSuggestion>, String> {
+        let q = prefix.trim();
+        let q_lower = q.to_lowercase();
+        let lim = limit.clamp(1, 30);
+        let mut out: Vec<SearchSuggestion> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let push = |out: &mut Vec<SearchSuggestion>,
+                    seen: &mut std::collections::HashSet<String>,
+                    text: String,
+                    kind: &str,
+                    detail: Option<String>| {
+            let text = text.trim().to_string();
+            if text.is_empty() || !seen.insert(text.to_lowercase()) {
+                return;
+            }
+            out.push(SearchSuggestion {
+                text,
+                kind: kind.to_string(),
+                detail,
+            });
+        };
+
+        const SMART: &[(&str, &str)] = &[
+            ("@tc", "T.C. Kimlik No"),
+            ("@tel", "Telefon"),
+            ("@mail", "E-Posta"),
+            ("@iban", "IBAN"),
+            ("@vkn", "Vergi No"),
+            ("@tarih", "Tarih"),
+            ("@tutar", "Tutar"),
+            ("@url", "Web Bağlantısı"),
+            ("@plaka", "Plaka"),
+            ("@ip", "IP Adresi"),
+        ];
+        if q.is_empty() || q_lower.starts_with('@') {
+            for (token, desc) in SMART {
+                if q.is_empty()
+                    || token.starts_with(&q_lower)
+                    || desc.to_lowercase().contains(&q_lower)
+                {
+                    push(
+                        &mut out,
+                        &mut seen,
+                        (*token).to_string(),
+                        "smart",
+                        Some((*desc).to_string()),
+                    );
+                }
+            }
+        }
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let like = format!("%{}%", escape_like(q));
+        let start = format!("{}%", escape_like(q));
+
+        // Son aramalar
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT query FROM search_history
+             WHERE query LIKE ?1 ESCAPE '^'
+             ORDER BY CASE WHEN query LIKE ?2 ESCAPE '^' THEN 0 ELSE 1 END, used_at DESC
+             LIMIT ?3",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(params![like, start, lim as i64], |r| r.get::<_, String>(0))
+            {
+                for item in rows.flatten() {
+                    if out.len() >= lim {
+                        break;
+                    }
+                    push(&mut out, &mut seen, item, "history", None);
+                }
+            }
+        }
+
+        // Kayıtlı aramalar
+        if out.len() < lim {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT name, query FROM saved_searches
+                 WHERE name LIKE ?1 ESCAPE '^' OR query LIKE ?1 ESCAPE '^'
+                 ORDER BY created_at DESC LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![like, lim as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (name, query) in rows.flatten() {
+                        if out.len() >= lim {
+                            break;
+                        }
+                        push(
+                            &mut out,
+                            &mut seen,
+                            query,
+                            "saved",
+                            Some(format!("★ {name}")),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Son indekslenen dosya adları
+        if out.len() < lim {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT name FROM files
+                 WHERE name LIKE ?1 ESCAPE '^'
+                 ORDER BY last_modify DESC LIMIT 20",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![like], |r| r.get::<_, String>(0)) {
+                    for name in rows.flatten() {
+                        if out.len() >= lim {
+                            break;
+                        }
+                        push(&mut out, &mut seen, name, "file", None);
+                    }
+                }
+            }
+        }
+
+        drop(conn);
+        out.truncate(lim);
         Ok(out)
     }
 
@@ -2648,9 +2682,7 @@ fn append_metadata_filters(
         match size_preset {
             "tiny" => where_clauses.push("f.size < 102400".to_string()),
             "small" => where_clauses.push("f.size >= 102400 AND f.size < 1048576".to_string()),
-            "medium" => {
-                where_clauses.push("f.size >= 1048576 AND f.size <= 10485760".to_string())
-            }
+            "medium" => where_clauses.push("f.size >= 1048576 AND f.size <= 10485760".to_string()),
             "large" => where_clauses.push("f.size > 10485760".to_string()),
             _ => {}
         }
@@ -2905,11 +2937,7 @@ fn build_smart_snippet(
     let total_chars = line.chars().count();
     let left_c = char_start.saturating_sub(65);
     let right_c = (char_start + 135).min(total_chars);
-    let win_start_b = line
-        .char_indices()
-        .nth(left_c)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    let win_start_b = line.char_indices().nth(left_c).map(|(i, _)| i).unwrap_or(0);
     let win_end_b = line
         .char_indices()
         .nth(right_c)
@@ -2925,7 +2953,12 @@ fn build_smart_snippet(
         slice.push('…');
     }
     let slice_body_offset = if left_c > 0 { '…'.len_utf8() } else { 0 };
-    let search_slice = &slice[slice_body_offset..slice.len().saturating_sub(if right_c < total_chars { '…'.len_utf8() } else { 0 })];
+    let search_slice = &slice[slice_body_offset
+        ..slice.len().saturating_sub(if right_c < total_chars {
+            '…'.len_utf8()
+        } else {
+            0
+        })];
     let mut spans = Vec::new();
     for (ms, me) in find_smart_matches_in_line(search_slice, kind) {
         let su16 = prefix_u16 + search_slice[..ms].encode_utf16().count();
@@ -3037,7 +3070,11 @@ fn scan_zstd_fragments_regex(
     (hits, total_hits)
 }
 
-fn scan_zstd_fragments(zstd_blob: &[u8], terms: &[String], max_hits: usize) -> (Vec<FragmentHit>, usize) {
+fn scan_zstd_fragments(
+    zstd_blob: &[u8],
+    terms: &[String],
+    max_hits: usize,
+) -> (Vec<FragmentHit>, usize) {
     if terms.is_empty() {
         return (Vec::new(), 0);
     }
@@ -3197,7 +3234,7 @@ mod tests {
 
     fn temp_db(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("anytext_test_{name}_{}.db", std::process::id()));
+        p.push(format!("mimoscan_test_{name}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
     }
@@ -3392,5 +3429,126 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    fn upsert_file(db: &IndexDb, path: &str, content: &str) {
+        let p = std::path::Path::new(path);
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let dir = p.parent().unwrap().to_string_lossy().to_string();
+        db.upsert_batch(&[FileUpsert {
+            path: path.into(),
+            name,
+            dir,
+            ext: "txt".into(),
+            category: "text".into(),
+            size: content.len() as u64,
+            last_modify: 1_700_000_000_000,
+            created_at: 1_699_000_000_000,
+            line_count: 1,
+            encoding: "UTF-8".into(),
+            text: content.into(),
+        }])
+        .unwrap();
+    }
+
+    #[test]
+    fn remove_root_preserves_nested_child_root_files() {
+        let path = temp_db("nested_roots");
+        let db = IndexDb::open(path.clone()).unwrap();
+        let parent = db.add_root("C:\\arsiv").unwrap();
+        let child = db.add_root("C:\\arsiv\\alt").unwrap();
+        upsert_file(&db, "C:\\arsiv\\ust.txt", "parent file uniquealpha");
+        upsert_file(&db, "C:\\arsiv\\alt\\alt.txt", "child file uniquebeta");
+        upsert_file(&db, "C:\\arsiv\\alt\\alt2.txt", "child file uniquegamma");
+        upsert_file(&db, "C:\\arsiv\\sil.txt", "parent file uniquedelta");
+
+        let removed = db.remove_root(parent.id).unwrap();
+        assert_eq!(removed, 2);
+
+        let roots = db.list_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, child.id);
+
+        for (q, hits) in [
+            ("uniquebeta", 1),
+            ("uniquegamma", 1),
+            ("uniquedelta", 0),
+            ("uniquealpha", 0),
+        ] {
+            let r = db
+                .search(&SearchRequest {
+                    query: q.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r.total_hits, hits, "query {q}");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rollback_added_roots_removes_only_new_drive_files() {
+        let path = temp_db("rollback_roots");
+        let db = IndexDb::open(path.clone()).unwrap();
+        let pre = db.add_root("C:\\Users\\Mesut\\Belgeler").unwrap();
+        upsert_file(
+            &db,
+            "C:\\Users\\Mesut\\Belgeler\\eski.txt",
+            "preserved preexistingtoken",
+        );
+        let _drive = db.add_root("C:\\").unwrap();
+        upsert_file(&db, "C:\\Temp\\yeni.txt", "rollback newlyindexedtoken");
+        upsert_file(
+            &db,
+            "C:\\Users\\Mesut\\Belgeler\\ek.txt",
+            "preserved nestednew token",
+        );
+        upsert_file(&db, "D:\\veri\\harici.txt", "rollback externalnewtoken");
+
+        let (removed_roots, removed_files) = db
+            .rollback_added_roots(
+                &["C:\\".to_string(), "D:\\".to_string()],
+                std::slice::from_ref(&pre.path),
+            )
+            .unwrap();
+        assert_eq!(removed_roots, 1);
+        assert_eq!(removed_files, 2);
+
+        let roots = db.list_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, "C:\\Users\\Mesut\\Belgeler");
+
+        for (q, hits) in [
+            ("preexistingtoken", 1),
+            ("nestednew", 1),
+            ("newlyindexedtoken", 0),
+            ("externalnewtoken", 0),
+        ] {
+            let r = db
+                .search(&SearchRequest {
+                    query: q.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r.total_hits, hits, "query {q}");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_epoch_marks_previous_searches_cancelled() {
+        let path = temp_db("cancel_epoch");
+        let db = IndexDb::open(path.clone()).unwrap();
+        let epoch = db.search_epoch();
+        assert!(!db.is_search_cancelled(epoch));
+        db.cancel_active_searches();
+        assert!(db.is_search_cancelled(epoch));
+        assert!(!db.is_search_cancelled(db.search_epoch()));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

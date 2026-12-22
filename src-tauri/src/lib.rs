@@ -1,9 +1,9 @@
 pub mod commands;
 
 use crate::commands::{AppState, GLOBAL_HOTKEY_ENABLED};
-use anytext_engine::db::IndexDb;
-use anytext_engine::http_api::HttpApiService;
-use anytext_engine::indexer::IndexerService;
+use mimoscan_engine::db::IndexDb;
+use mimoscan_engine::http_api::HttpApiService;
+use mimoscan_engine::indexer::IndexerService;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -209,14 +209,28 @@ fn migrate_legacy_db_if_needed(target_db: &PathBuf, app: &tauri::App) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
+            // Önceki MimoScan sürümlerinin taşınabilir veritabanı adı
+            candidates.push(exe_dir.join("MimoScanIndex").join("anytext.db"));
             candidates.push(exe_dir.join("AnytextIndex").join("anytext.db"));
         }
     }
     if let Ok(local_dir) = app.path().app_local_data_dir() {
         candidates.push(local_dir.join("index").join("anytext.db"));
+        candidates.push(local_dir.join("index").join("mimoscan.db"));
     }
     if let Some(local_base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local_base.join("com.anytext.desktop").join("index").join("anytext.db"));
+        candidates.push(
+            local_base
+                .join("com.anytext.desktop")
+                .join("index")
+                .join("anytext.db"),
+        );
+        candidates.push(
+            local_base
+                .join("com.mimoscan.desktop")
+                .join("index")
+                .join("mimoscan.db"),
+        );
     }
 
     for legacy_db in candidates {
@@ -230,11 +244,20 @@ fn migrate_legacy_db_if_needed(target_db: &PathBuf, app: &tauri::App) {
             if let Some(parent) = target_db.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::copy(&legacy_db, target_db);
-            let legacy_wal = legacy_db.with_file_name("anytext.db-wal");
-            if legacy_wal.exists() {
-                let target_wal = target_db.with_file_name("anytext.db-wal");
-                let _ = std::fs::copy(&legacy_wal, &target_wal);
+            let legacy_name = legacy_db
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "anytext.db".to_string());
+            let target_name = target_db
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "mimoscan.db".to_string());
+            for suffix in ["", "-wal", "-shm"] {
+                let src = legacy_db.with_file_name(format!("{legacy_name}{suffix}"));
+                if src.exists() {
+                    let dst = target_db.with_file_name(format!("{target_name}{suffix}"));
+                    let _ = std::fs::copy(&src, &dst);
+                }
             }
             break;
         }
@@ -303,8 +326,51 @@ fn start_global_hotkey_listener(handle: tauri::AppHandle) {
     });
 }
 
+#[derive(Clone)]
+struct TrayLabels {
+    show: String,
+    hide: String,
+    sync: String,
+    open_index: String,
+    quit: String,
+    tooltip: String,
+    balloon_title: String,
+    balloon_text: String,
+}
+
+fn tray_labels(lang: &str) -> TrayLabels {
+    let version = env!("CARGO_PKG_VERSION");
+    if lang == "en" {
+        TrayLabels {
+            show: "Show Window / Bring to Front".into(),
+            hide: "Hide to Tray (Background)".into(),
+            sync: "Sync Index".into(),
+            open_index: "Open Index Folder".into(),
+            quit: "Quit (Close Completely)".into(),
+            tooltip: format!(
+                "MimoScan v{version} — Local & Web Full-Text Search (Ctrl+Alt+F)"
+            ),
+            balloon_title: "MimoScan is in the System Tray".into(),
+            balloon_text: "I am here! Click the icon to search (Ctrl+Alt+F). Right-click to quit completely if you want.".into(),
+        }
+    } else {
+        TrayLabels {
+            show: "Pencereyi Göster / Öne Getir".into(),
+            hide: "Tepsiye Gizle (Arka Plan)".into(),
+            sync: "İndeksi Eşitle (Sync)".into(),
+            open_index: "İndeks Klasörünü Aç".into(),
+            quit: "Çıkış (Tamamen Kapat)".into(),
+            tooltip: format!(
+                "MimoScan v{version} — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)"
+            ),
+            balloon_title: "MimoScan Görev Çubuğu Tepsisinde".into(),
+            balloon_text: "Buradayım! Arama yapmak için simgeye tıklayın (Ctrl+Alt+F). İsterseniz sağ tıklayıp tamamen kapatabilirsiniz.".into(),
+        }
+    }
+}
+
 #[cfg(windows)]
-fn show_tray_minimized_notice() {
+fn show_tray_minimized_notice(lang: &str) {
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::AtomicBool;
     static BALLOON_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -316,46 +382,46 @@ fn show_tray_minimized_notice() {
         return;
     }
 
-    std::thread::spawn(|| {
+    let labels = tray_labels(lang);
+    let title = labels.balloon_title.replace('\'', "''");
+    let text = labels.balloon_text.replace('\'', "''");
+
+    std::thread::spawn(move || {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps = r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$n = New-Object System.Windows.Forms.NotifyIcon
-$n.Icon = [System.Drawing.SystemIcons]::Information
-$n.Visible = $true
-$n.BalloonTipTitle = 'MimoScan Görev Çubuğu Tepsisinde'
-$n.BalloonTipText = 'Buradayım! Arama yapmak için simgeye tıklayın (Ctrl+Alt+F). İsterseniz sağ tıklayıp tamamen kapatabilirsiniz.'
-$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-$n.ShowBalloonTip(4500)
-Start-Sleep -Milliseconds 5000
-$n.Visible = $false
-$n.Dispose()
-"#;
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms\n\
+Add-Type -AssemblyName System.Drawing\n\
+$n = New-Object System.Windows.Forms.NotifyIcon\n\
+$n.Icon = [System.Drawing.SystemIcons]::Information\n\
+$n.Visible = $true\n\
+$n.BalloonTipTitle = '{title}'\n\
+$n.BalloonTipText = '{text}'\n\
+$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info\n\
+$n.ShowBalloonTip(4500)\n\
+Start-Sleep -Milliseconds 5000\n\
+$n.Visible = $false\n\
+$n.Dispose()\n"
+        );
         let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         BALLOON_ACTIVE.store(false, Ordering::SeqCst);
     });
 }
 
-fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), String> {
-    let show_item = MenuItem::with_id(app, "show", "Pencereyi Göster / Öne Getir", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let hide_item = MenuItem::with_id(app, "hide", "Tepsiye Gizle (Arka Plan)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
-    let sync_item = MenuItem::with_id(app, "sync", "İndeksi Eşitle (Sync)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let folder_item =
-        MenuItem::with_id(app, "open_index", "İndeks Klasörünü Aç", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
-    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
-    let quit_item = MenuItem::with_id(app, "quit", "Çıkış (Tamamen Kapat)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-
-    let menu = Menu::with_items(
+fn build_tray_menu<R: tauri::Runtime>(
+    app: &impl tauri::Manager<R>,
+    labels: &TrayLabels,
+) -> tauri::Result<Menu<R>> {
+    let show_item = MenuItem::with_id(app, "show", &labels.show, true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, "hide", &labels.hide, true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sync_item = MenuItem::with_id(app, "sync", &labels.sync, true, None::<&str>)?;
+    let folder_item = MenuItem::with_id(app, "open_index", &labels.open_index, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", &labels.quit, true, None::<&str>)?;
+    Menu::with_items(
         app,
         &[
             &show_item,
@@ -367,11 +433,24 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), Strin
             &quit_item,
         ],
     )
-    .map_err(|e| e.to_string())?;
+}
 
+pub(crate) fn rebuild_tray_menu(app: &tauri::AppHandle, lang: &str) -> Result<(), String> {
+    let labels = tray_labels(lang);
+    if let Some(tray) = app.tray_by_id("mimoscan-tray") {
+        let menu = build_tray_menu(app, &labels).map_err(|e| e.to_string())?;
+        tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        let _ = tray.set_tooltip(Some(labels.tooltip.as_str()));
+    }
+    Ok(())
+}
+
+fn setup_system_tray(app: &tauri::App, data_dir_str: String, lang: &str) -> Result<(), String> {
+    let labels = tray_labels(lang);
+    let menu = build_tray_menu(app, &labels).map_err(|e| e.to_string())?;
     let mut builder = TrayIconBuilder::with_id("mimoscan-tray")
         .menu(&menu)
-        .tooltip("MimoScan v0.6.0 — Yerel & Web Tam Metin Arama (Ctrl+Alt+F)")
+        .tooltip(labels.tooltip.clone())
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -429,7 +508,7 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String) -> Result<(), Strin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
-        if anytext_engine::ocr::is_panic_suppressed() {
+        if mimoscan_engine::ocr::is_panic_suppressed() {
             return;
         }
         let msg = format!("PANIC: {info}");
@@ -439,7 +518,10 @@ pub fn run() {
     }));
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    append_log("MimoScan v0.6.0 başlatılıyor...");
+    append_log(&format!(
+        "MimoScan v{} başlatılıyor...",
+        env!("CARGO_PKG_VERSION")
+    ));
 
     #[cfg(windows)]
     if !handle_existing_instance_prompt(start_minimized) {
@@ -449,12 +531,23 @@ pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
                 #[cfg(windows)]
-                show_tray_minimized_notice();
+                {
+                    let lang = window
+                        .app_handle()
+                        .state::<AppState>()
+                        .db
+                        .get_settings()
+                        .map(|s| s.ui_language)
+                        .unwrap_or_else(|_| "tr".to_string());
+                    show_tray_minimized_notice(&lang);
+                }
             } else if matches!(event, WindowEvent::Destroyed) {
                 remove_instance_lock();
             }
@@ -463,12 +556,20 @@ pub fn run() {
             append_log("setup() başladı");
             let data_dir = preferred_data_dir();
             let data_dir_str = data_dir.to_string_lossy().to_string();
-            let db_path = data_dir.join("anytext.db");
+            let db_path = data_dir.join("mimoscan.db");
             migrate_legacy_db_if_needed(&db_path, app);
             append_log(&format!("DB açılıyor: {}", db_path.display()));
 
             let db = Arc::new(IndexDb::open(db_path)?);
+            let handle_search = app.handle().clone();
+            db.set_search_progress_callback(Arc::new(move |ev| {
+                let _ = handle_search.emit("search-progress", ev);
+            }));
             let indexer = Arc::new(IndexerService::new(Arc::clone(&db)));
+            let handle_preview = app.handle().clone();
+            indexer.set_scan_preview_callback(Arc::new(move |ev| {
+                let _ = handle_preview.emit("scan-preview-progress", ev);
+            }));
             let http_api = Arc::new(HttpApiService::new(Arc::clone(&db), Arc::clone(&indexer)));
 
             let handle_prog = app.handle().clone();
@@ -529,7 +630,8 @@ pub fn run() {
             #[cfg(windows)]
             start_global_hotkey_listener(app.handle().clone());
 
-            if let Err(e) = setup_system_tray(app, data_dir_str) {
+            let ui_lang = settings.ui_language.clone();
+            if let Err(e) = setup_system_tray(app, data_dir_str, &ui_lang) {
                 append_log(&format!("Sistem tepsisi simgesi oluşturulamadı: {e}"));
             }
 
@@ -551,6 +653,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::is_search_engine_started,
             commands::search,
+            commands::cancel_search,
             commands::get_result,
             commands::get_fragment,
             commands::get_fragment_all,
@@ -559,18 +662,31 @@ pub fn run() {
             commands::reindex_single_file,
             commands::sync_index,
             commands::cancel_sync,
+            commands::cancel_sync_and_rollback,
+            commands::check_index_integrity,
+            commands::optimize_index,
+            commands::backup_index_to,
+            commands::validate_index_backup,
+            commands::restore_index_from,
+            commands::rebuild_index,
+            commands::preview_index_scan,
+            commands::cancel_scan_preview,
             commands::get_index_logs,
             commands::clear_index_logs,
             commands::list_index_roots,
+            commands::list_system_drives,
             commands::add_index_root,
             commands::remove_index_root,
             commands::toggle_index_root,
             commands::get_search_history,
+            commands::get_search_suggestions,
             commands::clear_search_history,
             commands::list_saved_searches,
             commands::save_search,
             commands::delete_saved_search,
             commands::get_settings,
+            commands::set_ui_language,
+            commands::test_exclusion_rule,
             commands::update_settings,
             commands::get_index_stats_report,
             commands::open_firewall_port,

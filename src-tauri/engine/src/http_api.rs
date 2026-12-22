@@ -4,11 +4,205 @@ use crate::models::SearchRequest;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
-use std::net::UdpSocket;
+use std::io::Read;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+const MAX_CONCURRENT_REQUESTS: usize = 32;
+const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_CHARS: usize = 4000;
+const RATE_CAPACITY: f64 = 60.0;
+const RATE_REFILL_PER_SEC: f64 = 30.0;
+
+const MCP_SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_LATEST_VERSION: &str = "2025-06-18";
+const MCP_SESSION_TTL_MS: u64 = 60 * 60 * 1000;
+const MCP_MAX_SESSIONS: usize = 64;
+
+#[derive(Default)]
+struct McpSessionStore {
+    sessions: HashMap<String, McpSession>,
+    next_id: u64,
+}
+
+struct McpSession {
+    protocol_version: String,
+    last_seen_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl McpSessionStore {
+    fn cleanup(&mut self, now: u64) {
+        self.sessions
+            .retain(|_, s| now.saturating_sub(s.last_seen_ms) <= MCP_SESSION_TTL_MS);
+    }
+
+    fn create(&mut self, protocol_version: &str) -> String {
+        let now = now_ms();
+        self.cleanup(now);
+        if self.sessions.len() >= MCP_MAX_SESSIONS {
+            if let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.sessions.remove(&oldest);
+            }
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = format!("ms-{:x}-{:x}-{:x}", now, std::process::id(), self.next_id);
+        self.sessions.insert(
+            id.clone(),
+            McpSession {
+                protocol_version: protocol_version.to_string(),
+                last_seen_ms: now,
+            },
+        );
+        id
+    }
+
+    fn touch(&mut self, id: &str) -> Option<String> {
+        let now = now_ms();
+        self.cleanup(now);
+        let session = self.sessions.get_mut(id)?;
+        session.last_seen_ms = now;
+        Some(session.protocol_version.clone())
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        self.sessions.remove(id).is_some()
+    }
+}
+
+fn negotiate_mcp_protocol(client_version: Option<&str>) -> String {
+    match client_version {
+        Some(v) if MCP_SUPPORTED_VERSIONS.contains(&v) => v.to_string(),
+        _ => MCP_LATEST_VERSION.to_string(),
+    }
+}
+
+fn header_value(req: &tiny_http::Request, name: &str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn json_with_headers(
+    status: u16,
+    body: String,
+    headers: Vec<(String, String)>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = json_response(status, body);
+    for (k, v) in headers {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp = resp.with_header(h);
+        }
+    }
+    resp
+}
+
+struct RateLimiter {
+    buckets: Mutex<HashMap<IpAddr, (Instant, f64)>>,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return true;
+        };
+        if map.len() > 512 {
+            map.retain(|_, (t, _)| now.saturating_duration_since(*t).as_secs() < 120);
+        }
+        let entry = map.entry(ip).or_insert((now, RATE_CAPACITY));
+        let elapsed = now.saturating_duration_since(entry.0).as_secs_f64();
+        entry.0 = now;
+        entry.1 = (entry.1 + elapsed * RATE_REFILL_PER_SEC).min(RATE_CAPACITY);
+        if entry.1 < 1.0 {
+            false
+        } else {
+            entry.1 -= 1.0;
+            true
+        }
+    }
+}
+
+fn token_from_header(name: &str, value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("X-MimoScan-Token") {
+        return Some(v.to_string());
+    }
+    if name.eq_ignore_ascii_case("Authorization") {
+        for prefix in ["Bearer ", "bearer "] {
+            if let Some(rest) = v.strip_prefix(prefix) {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_request_token(req: &tiny_http::Request) -> Option<String> {
+    for h in req.headers() {
+        if let Some(tok) = token_from_header(h.field.as_str().as_str(), h.value.as_str()) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn token_matches(presented: Option<&str>, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    match presented {
+        Some(token) => constant_time_eq(token, expected),
+        None => false,
+    }
+}
+
+fn authorize(req: &tiny_http::Request, expected: &str) -> bool {
+    let presented = extract_request_token(req);
+    token_matches(presented.as_deref(), expected)
+}
 
 pub struct HttpApiService {
     db: Arc<IndexDb>,
@@ -19,6 +213,27 @@ pub struct HttpApiService {
     stop_flag: Mutex<Option<Arc<AtomicBool>>>,
     active_server: Mutex<Option<Arc<Server>>>,
     worker_exited: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+pub fn validate_http_config(
+    enabled: bool,
+    bind_all: bool,
+    access_token: &str,
+) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let trimmed = access_token.trim();
+    if bind_all && trimmed.len() < 8 {
+        return Err(
+            "Yerel ağa (0.0.0.0) açmak için en az 8 karakterlik bir PIN/Token belirlemelisiniz."
+                .to_string(),
+        );
+    }
+    if !trimmed.is_empty() && trimmed.len() < 4 {
+        return Err("PIN/Token en az 4 karakter olmalıdır.".to_string());
+    }
+    Ok(())
 }
 
 pub fn list_lan_ips() -> Vec<String> {
@@ -159,6 +374,9 @@ impl HttpApiService {
             return Ok(());
         }
 
+        validate_http_config(true, bind_all, &access_token)?;
+        let trimmed_token = access_token.trim().to_string();
+
         let host = if bind_all { "0.0.0.0" } else { "127.0.0.1" };
         let addr = format!("{host}:{port}");
         let mut last_err = String::new();
@@ -202,18 +420,44 @@ impl HttpApiService {
         let db = Arc::clone(&self.db);
         let indexer = Arc::clone(&self.indexer);
         let running = Arc::clone(&self.running);
-        let token_req = access_token.trim().to_string();
+        let token_req = trimmed_token;
 
         std::thread::spawn(move || {
+            let limiter = RateLimiter::new();
+            let active_requests = Arc::new(AtomicUsize::new(0));
+            let mcp_sessions = Arc::new(Mutex::new(McpSessionStore::default()));
             for req in server.incoming_requests() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                let remote_ip = req
+                    .remote_addr()
+                    .map(|addr| addr.ip())
+                    .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+                if !limiter.allow(remote_ip) {
+                    let _ = req.respond(json_response(
+                        429,
+                        json!({ "error": "Çok fazla istek. Lütfen kısa süre sonra tekrar deneyin." })
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                if active_requests.load(Ordering::SeqCst) >= MAX_CONCURRENT_REQUESTS {
+                    let _ = req.respond(json_response(
+                        503,
+                        json!({ "error": "Sunucu meşgul. Lütfen tekrar deneyin." }).to_string(),
+                    ));
+                    continue;
+                }
+                active_requests.fetch_add(1, Ordering::SeqCst);
                 let db_c = Arc::clone(&db);
                 let idx_c = Arc::clone(&indexer);
                 let tok_c = token_req.clone();
+                let active_c = Arc::clone(&active_requests);
+                let sessions_c = Arc::clone(&mcp_sessions);
                 std::thread::spawn(move || {
-                    handle_http_request(req, &db_c, &idx_c, &tok_c);
+                    handle_http_request(req, &db_c, &idx_c, &tok_c, &sessions_c);
+                    active_c.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             running.store(false, Ordering::SeqCst);
@@ -229,6 +473,7 @@ fn handle_http_request(
     db: &Arc<IndexDb>,
     indexer: &Arc<IndexerService>,
     token_req: &str,
+    mcp_sessions: &Arc<Mutex<McpSessionStore>>,
 ) {
     let raw_url = req.url().to_string();
     let (path, query_str) = raw_url.split_once('?').unwrap_or((&raw_url, ""));
@@ -241,7 +486,8 @@ fn handle_http_request(
     }
 
     if method == Method::Get && (path == "/" || path == "/index.html") {
-        let _ = req.respond(html_response(200, WEB_UI_HTML));
+        let page = WEB_UI_HTML.replace("__MIMOSCAN_VERSION__", env!("CARGO_PKG_VERSION"));
+        let _ = req.respond(html_response(200, &page));
         return;
     }
 
@@ -249,7 +495,7 @@ fn handle_http_request(
         let body = json!({
             "ok": true,
             "app": "MimoScan",
-            "version": "0.6.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "authRequired": !token_req.is_empty(),
         })
         .to_string();
@@ -257,30 +503,35 @@ fn handle_http_request(
         return;
     }
 
-    // Token check for API / download / RPC / MCP endpoints when configured
-    if !token_req.is_empty() {
-        let header_tok = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("X-MimoScan-Token"))
-            .map(|h| h.value.as_str().trim().to_string());
-        let query_tok = params.get("token").cloned();
-        let ok = header_tok.as_deref() == Some(token_req)
-            || query_tok.as_deref() == Some(token_req);
-        if !ok {
-            let _ = req.respond(json_response(
-                401,
-                json!({ "error": "Erişim reddedildi: geçerli PIN/Token gerekli." }).to_string(),
-            ));
-            return;
-        }
+    // Token yalnızca HTTP başlığından kabul edilir (X-MimoScan-Token veya Authorization: Bearer).
+    // URL sorgu parametresindeki token kabul edilmez; böylece token tarayıcı geçmişine/loglara sızmaz.
+    if !token_req.is_empty() && !authorize(&req, token_req) {
+        let _ = req.respond(json_response(
+            401,
+            json!({ "error": "Erişim reddedildi: geçerli PIN/Token gerekli." }).to_string(),
+        ));
+        return;
     }
 
     if method == Method::Get && path == "/api/search" {
         let q = params.get("q").cloned().unwrap_or_default();
+        if q.chars().count() > MAX_QUERY_CHARS {
+            let _ = req.respond(json_response(
+                400,
+                json!({ "error": format!("Arama sorgusu çok uzun (en fazla {MAX_QUERY_CHARS} karakter).") })
+                    .to_string(),
+            ));
+            return;
+        }
         let cat = params.get("cat").cloned().filter(|s| !s.is_empty());
-        let use_regex = params.get("regex").map(|v| v == "1" || v == "true").unwrap_or(false);
-        let name_only = params.get("nameOnly").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let use_regex = params
+            .get("regex")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
+        let name_only = params
+            .get("nameOnly")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
         let limit = params
             .get("limit")
             .and_then(|v| v.parse::<usize>().ok())
@@ -334,13 +585,22 @@ fn handle_http_request(
                 if let Ok(file) = File::open(p) {
                     let fname = p
                         .file_name()
-                        .map(|n| n.to_string_lossy().replace('"', "_"))
+                        .map(|n| {
+                            n.to_string_lossy()
+                                .chars()
+                                .map(|c| {
+                                    if matches!(c, '"' | '\r' | '\n') {
+                                        '_'
+                                    } else {
+                                        c
+                                    }
+                                })
+                                .collect::<String>()
+                        })
                         .unwrap_or_else(|| "download.bin".to_string());
-                    let ct = Header::from_bytes(
-                        &b"Content-Type"[..],
-                        &b"application/octet-stream"[..],
-                    )
-                    .unwrap();
+                    let ct =
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..])
+                            .unwrap();
                     let cd = Header::from_bytes(
                         &b"Content-Disposition"[..],
                         format!("attachment; filename=\"{fname}\"").as_bytes(),
@@ -362,15 +622,74 @@ fn handle_http_request(
         return;
     }
 
-    if method == Method::Post && (path == "/rpc" || path == "/mcp") {
-        let mut raw = String::new();
-        let _ = req.as_reader().read_to_string(&mut raw);
-        let resp_body = if path == "/mcp" {
-            handle_mcp(db, indexer, &raw)
-        } else {
-            handle_rpc(db, indexer, &raw)
+    if method == Method::Get && path == "/mcp" {
+        let _ = req.respond(json_with_headers(
+            405,
+            json!({
+                "error": "Bu sunucu SSE akışı sunmuyor; Streamable HTTP için POST /mcp kullanın.",
+                "allowed": ["POST", "DELETE"]
+            })
+            .to_string(),
+            vec![("Allow".to_string(), "POST, DELETE".to_string())],
+        ));
+        return;
+    }
+
+    if method == Method::Delete && path == "/mcp" {
+        let Some(session_id) = header_value(&req, "Mcp-Session-Id") else {
+            let _ = req.respond(json_response(
+                400,
+                json!({ "error": "Mcp-Session-Id başlığı gerekli." }).to_string(),
+            ));
+            return;
         };
-        let _ = req.respond(json_response(200, resp_body));
+        let removed = mcp_sessions
+            .lock()
+            .map(|mut guard| guard.remove(&session_id))
+            .unwrap_or(false);
+        if removed {
+            let _ = req.respond(Response::empty(StatusCode(204)));
+        } else {
+            let _ = req.respond(json_response(
+                404,
+                json!({ "error": "MCP oturumu bulunamadı." }).to_string(),
+            ));
+        }
+        return;
+    }
+
+    if method == Method::Post && (path == "/rpc" || path == "/mcp") {
+        if let Some(len) = req.body_length() {
+            if len > MAX_RPC_BODY_BYTES {
+                let _ = req.respond(json_response(
+                    413,
+                    json!({ "error": "İstek gövdesi çok büyük." }).to_string(),
+                ));
+                return;
+            }
+        }
+        let mut raw = String::new();
+        let mut limited = req.as_reader().take((MAX_RPC_BODY_BYTES + 1) as u64);
+        if limited.read_to_string(&mut raw).is_err() {
+            let _ = req.respond(json_response(
+                400,
+                json!({ "error": "İstek gövdesi okunamadı." }).to_string(),
+            ));
+            return;
+        }
+        if raw.len() > MAX_RPC_BODY_BYTES {
+            let _ = req.respond(json_response(
+                413,
+                json!({ "error": "İstek gövdesi çok büyük." }).to_string(),
+            ));
+            return;
+        }
+        if path == "/mcp" {
+            handle_mcp_streamable(req, &raw, db, indexer, mcp_sessions);
+        } else {
+            let resp_body = handle_rpc(db, indexer, &raw);
+            let _ = req.respond(json_response(200, resp_body));
+        }
         return;
     }
 
@@ -426,23 +745,34 @@ fn html_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> 
     let ct = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
     let cc = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap();
     let cn = Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap();
+    let nosniff = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap();
+    let deny = Header::from_bytes(&b"X-Frame-Options"[..], &b"DENY"[..]).unwrap();
+    let referrer = Header::from_bytes(&b"Referrer-Policy"[..], &b"no-referrer"[..]).unwrap();
     Response::from_string(body)
         .with_status_code(StatusCode(status))
         .with_header(ct)
         .with_header(cc)
         .with_header(cn)
+        .with_header(nosniff)
+        .with_header(deny)
+        .with_header(referrer)
 }
 
 fn json_response(status: u16, body: String) -> Response<std::io::Cursor<Vec<u8>>> {
-    let ct =
-        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+    let ct = Header::from_bytes(
+        &b"Content-Type"[..],
+        &b"application/json; charset=utf-8"[..],
+    )
+    .unwrap();
     let cc = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap();
     let cn = Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap();
+    let nosniff = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap();
     Response::from_string(body)
         .with_status_code(StatusCode(status))
         .with_header(ct)
         .with_header(cc)
         .with_header(cn)
+        .with_header(nosniff)
 }
 
 fn handle_rpc(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> String {
@@ -459,60 +789,193 @@ fn handle_rpc(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> St
     }
 }
 
-fn handle_mcp(db: &Arc<IndexDb>, indexer: &Arc<IndexerService>, raw: &str) -> String {
+fn mcp_tools_value() -> Value {
+    json!([
+        {
+            "name": "mimoscan.v1.status",
+            "description": "Get search engine status and indexed file count",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mimoscan.v1.search",
+            "description": "Full-text search across indexed documents",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" },
+                    "filterDir": { "type": "string" },
+                    "useRegex": { "type": "boolean" },
+                    "fileCategory": { "type": "string" },
+                    "extension": { "type": "string" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "mimoscan.v1.getFragmentAll",
+            "description": "Get all matching fragments for a fid",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "fid": { "type": "string" }, "query": { "type": "string" } },
+                "required": ["fid", "query"]
+            }
+        },
+        {
+            "name": "mimoscan.v1.getText",
+            "description": "Get raw indexed text by fid",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "fid": { "type": "string" } },
+                "required": ["fid"]
+            }
+        },
+        {
+            "name": "mimoscan.listIndexRoots",
+            "description": "List configured index root directories",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mimoscan.v1.syncIndex",
+            "description": "Trigger incremental background index sync",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+/// MCP Streamable HTTP (2025-06-18 / 2025-03-26 / 2024-11-05) uç noktası.
+fn handle_mcp_streamable(
+    req: tiny_http::Request,
+    raw: &str,
+    db: &Arc<IndexDb>,
+    indexer: &Arc<IndexerService>,
+    sessions: &Arc<Mutex<McpSessionStore>>,
+) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } }).to_string();
+        let _ = req.respond(json_response(
+            400,
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            })
+            .to_string(),
+        ));
+        return;
     };
-    let id = val.get("id").cloned().unwrap_or(Value::Null);
+    let id = val.get("id").cloned();
     let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    match method {
-        "initialize" => json!({
+    if method == "initialize" {
+        let client_version = params.get("protocolVersion").and_then(|v| v.as_str());
+        let protocol = negotiate_mcp_protocol(client_version);
+        let session_id = sessions.lock().ok().map(|mut g| g.create(&protocol));
+        let Some(session_id) = session_id else {
+            let _ = req.respond(json_response(
+                500,
+                json!({ "error": "MCP oturumu oluşturulamadı." }).to_string(),
+            ));
+            return;
+        };
+        let result = json!({
+            "protocolVersion": protocol,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "mimoscan-mcp", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": "MimoScan local full-text search server. Use mimoscan.v1.search and other mimoscan.* tools."
+        });
+        let body = json!({
             "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "mimoscan-mcp", "version": "0.6.0" },
-                "capabilities": { "tools": {} }
-            }
+            "id": id.unwrap_or(Value::Null),
+            "result": result
         })
-        .to_string(),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": [
-                    { "name": "anytxt.v1.status", "description": "Get search engine status and indexed file count", "inputSchema": { "type": "object", "properties": {} } },
-                    { "name": "anytxt.v1.search", "description": "Full-text search across indexed documents", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" }, "offset": { "type": "integer" }, "filterDir": { "type": "string" }, "useRegex": { "type": "boolean" } }, "required": ["query"] } },
-                    { "name": "anytxt.v1.getFragmentAll", "description": "Get all matching fragments for a fid", "inputSchema": { "type": "object", "properties": { "fid": { "type": "string" }, "query": { "type": "string" } }, "required": ["fid", "query"] } },
-                    { "name": "anytxt.v1.getText", "description": "Get raw indexed text by fid", "inputSchema": { "type": "object", "properties": { "fid": { "type": "string" } }, "required": ["fid"] } },
-                    { "name": "anytxt_list_index_roots", "description": "List configured index root directories", "inputSchema": { "type": "object", "properties": {} } },
-                    { "name": "anytxt.v1.syncIndex", "description": "Trigger incremental background index sync", "inputSchema": { "type": "object", "properties": {} } }
-                ]
-            }
-        })
-        .to_string(),
+        .to_string();
+        let _ = req.respond(json_with_headers(
+            200,
+            body,
+            vec![
+                ("Mcp-Session-Id".to_string(), session_id),
+                ("MCP-Protocol-Version".to_string(), protocol),
+            ],
+        ));
+        return;
+    }
+
+    let Some(session_id) = header_value(&req, "Mcp-Session-Id") else {
+        let _ = req.respond(json_response(
+            400,
+            json!({ "error": "Mcp-Session-Id başlığı gerekli. Önce initialize isteği gönderin." })
+                .to_string(),
+        ));
+        return;
+    };
+    let session_protocol = sessions.lock().ok().and_then(|mut g| g.touch(&session_id));
+    let Some(session_protocol) = session_protocol else {
+        let _ = req.respond(json_response(
+            404,
+            json!({ "error": "MCP oturumu bulunamadı veya süresi doldu." }).to_string(),
+        ));
+        return;
+    };
+
+    if let Some(proto_hdr) = header_value(&req, "MCP-Protocol-Version") {
+        if !MCP_SUPPORTED_VERSIONS.contains(&proto_hdr.as_str()) || proto_hdr != session_protocol {
+            let _ = req.respond(json_response(
+                400,
+                json!({ "error": "Desteklenmeyen veya oturumla uyuşmayan MCP-Protocol-Version başlığı." })
+                    .to_string(),
+            ));
+            return;
+        }
+    }
+
+    // JSON-RPC bildirimleri (id yok) → 202 Accepted, gövdesiz
+    let Some(id) = id else {
+        let _ = req.respond(Response::empty(StatusCode(202)));
+        return;
+    };
+
+    let response_result: Result<Value, (i32, String)> = match method {
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": mcp_tools_value() })),
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match dispatch_method(db, indexer, name, &args) {
-                Ok(res) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }] }
-                })
-                .to_string(),
-                Err(msg) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "isError": true, "content": [{ "type": "text", "text": msg }] }
-                })
-                .to_string(),
+                Ok(res) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&res).unwrap_or_default()
+                    }],
+                    "isError": false
+                })),
+                Err(msg) => Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": msg }]
+                })),
             }
         }
-        _ => handle_rpc(db, indexer, raw),
-    }
+        other => Err((-32601, format!("Method not found: {other}"))),
+    };
+
+    let body = match response_result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        })
+        .to_string(),
+    };
+    let _ = req.respond(json_with_headers(
+        200,
+        body,
+        vec![("MCP-Protocol-Version".to_string(), session_protocol)],
+    ));
 }
 
 fn dispatch_method(
@@ -522,12 +985,14 @@ fn dispatch_method(
     params: &Value,
 ) -> Result<Value, String> {
     match method {
-        "anytxt.v1.status" | "ATRpcServer.Searcher.V1.IsSearchEngineStarted" => {
+        "mimoscan.v1.status"
+        | "anytxt.v1.status"
+        | "ATRpcServer.Searcher.V1.IsSearchEngineStarted" => {
             let (indexed_files, total_bytes, root_count) = db.get_stats()?;
             Ok(json!({
                 "started": true,
                 "app": "MimoScan",
-                "version": "0.6.0",
+                "version": env!("CARGO_PKG_VERSION"),
                 "indexedFiles": indexed_files,
                 "totalBytes": total_bytes,
                 "rootCount": root_count,
@@ -535,11 +1000,13 @@ fn dispatch_method(
                 "progress": indexer.progress_snapshot(),
             }))
         }
-        "anytxt_list_index_roots" => {
+        "mimoscan.listIndexRoots" | "anytxt_list_index_roots" => {
             let roots = db.list_roots()?;
             Ok(serde_json::to_value(roots).map_err(|e| e.to_string())?)
         }
-        "anytxt.v1.search"
+        "mimoscan.v1.search"
+        | "mimoscan.v1.getResult"
+        | "anytxt.v1.search"
         | "anytxt.v1.getResult"
         | "ATRpcServer.Searcher.V1.Search"
         | "ATRpcServer.Searcher.V1.GetResult" => {
@@ -576,24 +1043,28 @@ fn dispatch_method(
             let res = db.search(&req)?;
             Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
-        "anytxt.v1.getFragment" | "ATRpcServer.Searcher.V1.GetFragment" => {
+        "mimoscan.v1.getFragment"
+        | "anytxt.v1.getFragment"
+        | "ATRpcServer.Searcher.V1.GetFragment" => {
             let fid = params.get("fid").and_then(|v| v.as_str()).unwrap_or("");
             let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let res = db.get_fragments(fid, query, 5, false)?;
             Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
-        "anytxt.v1.getFragmentAll" | "ATRpcServer.Searcher.V1.GetFragmentAll" => {
+        "mimoscan.v1.getFragmentAll"
+        | "anytxt.v1.getFragmentAll"
+        | "ATRpcServer.Searcher.V1.GetFragmentAll" => {
             let fid = params.get("fid").and_then(|v| v.as_str()).unwrap_or("");
             let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let res = db.get_fragments(fid, query, 500, false)?;
             Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
-        "anytxt.v1.getText" | "ATRpcServer.Searcher.V1.GetRawTextByFID" => {
+        "mimoscan.v1.getText" | "anytxt.v1.getText" | "ATRpcServer.Searcher.V1.GetRawTextByFID" => {
             let fid = params.get("fid").and_then(|v| v.as_str()).unwrap_or("");
             let res = db.get_raw_text_by_fid(fid)?;
             Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
-        "anytxt.v1.syncIndex" | "ATRpcServer.Searcher.V1.SyncIndex" => {
+        "mimoscan.v1.syncIndex" | "anytxt.v1.syncIndex" | "ATRpcServer.Searcher.V1.SyncIndex" => {
             let started = indexer.start_background_sync(None);
             Ok(json!({ "started": started }))
         }
@@ -606,7 +1077,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MimoScan Web v0.6.0 — Uzaktan Arama & İndirme</title>
+<title>MimoScan Web __MIMOSCAN_VERSION__ — Uzaktan Arama & İndirme</title>
 <style>
   :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #3b82f6; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
@@ -626,8 +1097,8 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
   .info { font-size: 12px; color: var(--muted); margin-top: 3px; word-break: break-all; }
   .snip { font-size: 13px; margin-top: 8px; background: #0f172a; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
   .actions { display: flex; gap: 8px; }
-  .dl { text-decoration: none; background: #10b981; color: #052e16; font-weight: 600; padding: 6px 10px; border-radius: 6px; font-size: 12px; }
-  .pv { background: #334155; color: #fff; padding: 6px 10px; border-radius: 6px; border: none; font-size: 12px; }
+  .dl { text-decoration: none; background: #10b981; color: #052e16; font-weight: 600; padding: 6px 10px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; }
+  .pv { background: #334155; color: #fff; padding: 6px 10px; border-radius: 6px; border: none; font-size: 12px; cursor: pointer; }
   dialog { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 12px; max-width: 820px; width: 92vw; max-height: 82vh; }
   dialog::backdrop { background: rgba(0,0,0,0.7); }
   pre { white-space: pre-wrap; word-break: break-word; background: #0f172a; padding: 12px; border-radius: 8px; max-height: 60vh; overflow: auto; font-size: 12px; }
@@ -637,7 +1108,7 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">v0.6.0</span></h1>
+      <h1>MimoScan Web <span style="font-size:12px;color:#93c5fd">__MIMOSCAN_VERSION__</span></h1>
       <div class="sub">Yerel &amp; Uzak Arşiv Arama ve İndirme Arayüzü</div>
     </div>
     <input id="tok" type="password" placeholder="PIN / Token (gerekiyorsa)" style="max-width:210px;flex:0 0 auto" />
@@ -668,44 +1139,161 @@ const WEB_UI_HTML: &str = r#"<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const tok = () => $('tok').value.trim();
+const authHeaders = () => { const t = tok(); return t ? { 'X-MimoScan-Token': t } : {}; };
 function fmtBytes(b){ if(b<1024)return b+' B'; if(b<1048576)return (b/1024).toFixed(1)+' KB'; return (b/1048576).toFixed(2)+' MB'; }
 function fmtDate(ms){ return ms ? new Date(ms).toLocaleString() : '-'; }
 async function doSearch(){
   const q = $('q').value.trim();
   if(!q){ $('list').innerHTML=''; $('meta').textContent='Arama yapmak için terim girin...'; return; }
   $('meta').textContent = 'Aranıyor...';
-  const p = new URLSearchParams({ q, cat: $('cat').value, regex: $('rx').checked ? '1':'0', limit: '60' });
-  if(tok()) p.set('token', tok());
-  const r = await fetch('/api/search?' + p.toString());
-  const d = await r.json();
-  if(d.error){ $('meta').textContent = d.error; $('list').innerHTML=''; return; }
-  if(d.queryError){ $('meta').textContent = d.queryError; $('list').innerHTML=''; return; }
-  $('meta').textContent = d.totalHits + ' sonuç bulundu (' + d.elapsedMs + ' ms)';
-  $('list').innerHTML = d.records.map(rec => {
-    const dp = new URLSearchParams({ fid: rec.fid }); if(tok()) dp.set('token', tok());
-    return `<div class="card">
-      <div class="card-top">
-        <span class="name">${escapeHtml(rec.name)} <small style="color:#94a3b8">(.${escapeHtml(rec.ext)})</small></span>
-        <div class="actions">
-          <button class="pv" onclick="previewFile('${rec.fid}', '${escapeJs(rec.name)}')">Önizle</button>
-          <a class="dl" href="/download?${dp.toString()}">İndir</a>
+  try {
+    const p = new URLSearchParams({ q, cat: $('cat').value, regex: $('rx').checked ? '1':'0', limit: '60' });
+    const r = await fetch('/api/search?' + p.toString(), { headers: authHeaders() });
+    const d = await r.json().catch(() => ({ error: 'Sunucu yanıtı okunamadı (' + r.status + ')' }));
+    if(!r.ok && !d.error) d.error = 'İstek başarısız (' + r.status + ')';
+    if(d.error){ $('meta').textContent = d.error; $('list').innerHTML=''; return; }
+    if(d.queryError){ $('meta').textContent = d.queryError; $('list').innerHTML=''; return; }
+    $('meta').textContent = d.totalHits + ' sonuç bulundu (' + d.elapsedMs + ' ms)';
+    $('list').innerHTML = d.records.map(rec => {
+      return `<div class="card">
+        <div class="card-top">
+          <span class="name">${escapeHtml(rec.name)} <small style="color:#94a3b8">(.${escapeHtml(rec.ext)})</small></span>
+          <div class="actions">
+            <button class="pv" data-fid="${escapeHtml(rec.fid)}" data-name="${escapeHtml(rec.name)}">Önizle</button>
+            <button class="dl" data-fid="${escapeHtml(rec.fid)}" data-name="${escapeHtml(rec.name)}">İndir</button>
+          </div>
         </div>
-      </div>
-      <div class="info">${escapeHtml(rec.file)} • ${fmtBytes(rec.size)} • Son Güncelleme: ${fmtDate(rec.lastModify)}</div>
-      ${rec.snipset ? `<div class="snip">${escapeHtml(rec.snipset)}</div>` : ''}
-    </div>`;
-  }).join('');
+        <div class="info">${escapeHtml(rec.file)} • ${fmtBytes(rec.size)} • Son Güncelleme: ${fmtDate(rec.lastModify)}</div>
+        ${rec.snipset ? `<div class="snip">${escapeHtml(rec.snipset)}</div>` : ''}
+      </div>`;
+    }).join('');
+  } catch (err) {
+    $('meta').textContent = 'Arama hatası: ' + err;
+  }
 }
 async function previewFile(fid, name){
-  const p = new URLSearchParams({ fid }); if(tok()) p.set('token', tok());
+  const p = new URLSearchParams({ fid });
   $('dlgTitle').textContent = name; $('dlgBody').textContent = 'Yükleniyor...'; $('dlg').showModal();
-  const r = await fetch('/api/preview?' + p.toString());
-  const d = await r.json();
-  $('dlgBody').textContent = d.error || d.text || '(Boş)';
+  try {
+    const r = await fetch('/api/preview?' + p.toString(), { headers: authHeaders() });
+    const d = await r.json().catch(() => ({ error: 'Yanıt okunamadı (' + r.status + ')' }));
+    $('dlgBody').textContent = d.error || d.text || '(Boş)';
+  } catch (err) {
+    $('dlgBody').textContent = 'Hata: ' + err;
+  }
 }
-function escapeHtml(s){ return String(s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function escapeJs(s){ return String(s||'').replace(/['\\]/g, '\\$&'); }
+async function downloadFile(fid, name){
+  try {
+    const p = new URLSearchParams({ fid });
+    const r = await fetch('/download?' + p.toString(), { headers: authHeaders() });
+    if(!r.ok){
+      const d = await r.json().catch(() => ({}));
+      alert(d.error || 'İndirme başarısız (' + r.status + ')');
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name || 'download';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    alert('İndirme hatası: ' + err);
+  }
+}
+function escapeHtml(s){ return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 $('f').addEventListener('submit', e => { e.preventDefault(); doSearch(); });
+$('list').addEventListener('click', e => {
+  const btn = e.target instanceof Element ? e.target.closest('button[data-fid]') : null;
+  if(!btn) return;
+  const fid = btn.dataset.fid; const name = btn.dataset.name || '';
+  if(btn.classList.contains('pv')) previewFile(fid, name);
+  else if(btn.classList.contains('dl')) downloadFile(fid, name);
+});
 </script>
 </body>
 </html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_headers_and_constant_time_compare() {
+        assert_eq!(
+            token_from_header("X-MimoScan-Token", " secret "),
+            Some("secret".to_string())
+        );
+        assert_eq!(
+            token_from_header("Authorization", "Bearer abc123"),
+            Some("abc123".to_string())
+        );
+        assert_eq!(
+            token_from_header("Authorization", "bearer xyz"),
+            Some("xyz".to_string())
+        );
+        assert_eq!(token_from_header("Authorization", "Basic abc"), None);
+        assert_eq!(token_from_header("X-MimoScan-Token", "   "), None);
+        assert!(constant_time_eq("token123", "token123"));
+        assert!(!constant_time_eq("token123", "token124"));
+        assert!(!constant_time_eq("short", "longer"));
+        assert!(token_matches(None, ""));
+        assert!(!token_matches(None, "secret"));
+        assert!(!token_matches(Some("wrong"), "secret"));
+        assert!(token_matches(Some("secret"), "secret"));
+    }
+
+    #[test]
+    fn rate_limiter_blocks_burst_then_allows_other_ip() {
+        let limiter = RateLimiter::new();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+        for _ in 0..(RATE_CAPACITY as usize) {
+            assert!(limiter.allow(ip));
+        }
+        assert!(!limiter.allow(ip));
+        assert!(limiter.allow(other));
+    }
+
+    #[test]
+    fn mcp_protocol_negotiation_and_sessions() {
+        assert_eq!(negotiate_mcp_protocol(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(
+            negotiate_mcp_protocol(Some("1999-01-01")),
+            MCP_LATEST_VERSION
+        );
+        assert_eq!(negotiate_mcp_protocol(None), MCP_LATEST_VERSION);
+
+        let mut store = McpSessionStore::default();
+        let a = store.create("2025-06-18");
+        let b = store.create("2024-11-05");
+        assert_ne!(a, b);
+        assert_eq!(store.touch(&a).as_deref(), Some("2025-06-18"));
+        assert_eq!(store.touch("missing"), None);
+        assert!(store.remove(&b));
+        assert!(store.touch(&b).is_none());
+        assert!(store.touch(&a).is_some());
+    }
+
+    #[test]
+    fn mcp_tools_use_mimoscan_names() {
+        let tools = mcp_tools_value();
+        let arr = tools.as_array().expect("tools array");
+        assert!(arr.len() >= 6);
+        for tool in arr {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(name.starts_with("mimoscan."), "tool name: {name}");
+        }
+    }
+
+    #[test]
+    fn validates_http_tokens_for_lan_exposure() {
+        assert!(validate_http_config(false, true, "").is_ok());
+        assert!(validate_http_config(true, false, "").is_ok());
+        assert!(validate_http_config(true, true, "").is_err());
+        assert!(validate_http_config(true, true, "short").is_err());
+        assert!(validate_http_config(true, true, "guclu-parola-123").is_ok());
+        assert!(validate_http_config(true, false, "abc").is_err());
+        assert!(validate_http_config(true, false, "abcd").is_ok());
+    }
+}

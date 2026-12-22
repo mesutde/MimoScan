@@ -1,9 +1,11 @@
 use crate::db::{normalize_root_path, ExistingAuditMeta, ExistingFileMeta, FileUpsert, IndexDb};
 use crate::extractor::{
-    check_file_support, extract_text_with_reason, is_excluded_path, is_supported_file,
-    ExtractionOutcome, FileSupportCheck,
+    check_file_support, extract_text_with_reason, is_drive_root, is_excluded_path,
+    is_supported_file, is_system_excluded_rel, should_skip_system_dirs, ExtractionOutcome,
+    FileSupportCheck,
 };
-use crate::models::{FileAuditEntry, IndexLogEntry, IndexPhase, IndexProgressEvent};
+use crate::models::{FileAuditEntry, IndexLogEntry, IndexPhase, IndexProgressEvent, OcrConfig};
+use crate::scan_preview::{preview_index_scan, ScanPreviewProgress, ScanPreviewReport};
 use chrono::Local;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rayon::prelude::*;
@@ -16,8 +18,28 @@ use walkdir::WalkDir;
 
 pub type ProgressCallback = Arc<dyn Fn(IndexProgressEvent) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(IndexLogEntry) + Send + Sync>;
+pub type PreviewCallback = Arc<dyn Fn(ScanPreviewProgress) + Send + Sync>;
 
 const MAX_LOG_ENTRIES: usize = 600;
+/// Tarama sırasında bellekte biriktirilecek en fazla dosya sayısı.
+/// Bu sayıya ulaşınca grup hemen ayrıştırılıp veritabanına yazılır.
+const PARSE_BATCH_SIZE: usize = 192;
+/// Üretici (Rayon) ile tüketici (DB yazıcı) arasındaki sınırlı kanal kapasitesi.
+const PARSE_CHANNEL_CAPACITY: usize = 16;
+
+struct PendingParseItem {
+    path: PathBuf,
+    ext: String,
+    category: String,
+    size: u64,
+    last_modify: i64,
+    created_at: i64,
+}
+
+enum ChunkOutcome {
+    Upsert(FileUpsert),
+    Audit(FileAuditEntry),
+}
 
 pub struct IndexerService {
     db: Arc<IndexDb>,
@@ -25,10 +47,15 @@ pub struct IndexerService {
     logs: Arc<Mutex<VecDeque<IndexLogEntry>>>,
     syncing: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
+    last_cancelled: Arc<AtomicBool>,
+    last_progress_emit: Arc<Mutex<Option<(Instant, crate::models::IndexPhase)>>>,
     watcher_active: Arc<AtomicBool>,
     watcher_handle: Mutex<Option<WatcherState>>,
     on_progress: Mutex<Option<ProgressCallback>>,
     on_log: Mutex<Option<LogCallback>>,
+    preview_cancel: Arc<AtomicBool>,
+    preview_running: Arc<AtomicBool>,
+    on_preview: Mutex<Option<PreviewCallback>>,
 }
 
 struct WatcherState {
@@ -44,11 +71,47 @@ impl IndexerService {
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             syncing: Arc::new(AtomicBool::new(false)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            last_cancelled: Arc::new(AtomicBool::new(false)),
+            last_progress_emit: Arc::new(Mutex::new(None)),
             watcher_active: Arc::new(AtomicBool::new(false)),
             watcher_handle: Mutex::new(None),
             on_progress: Mutex::new(None),
             on_log: Mutex::new(None),
+            preview_cancel: Arc::new(AtomicBool::new(false)),
+            preview_running: Arc::new(AtomicBool::new(false)),
+            on_preview: Mutex::new(None),
         }
+    }
+
+    pub fn set_scan_preview_callback(&self, cb: PreviewCallback) {
+        if let Ok(mut guard) = self.on_preview.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn cancel_scan_preview(&self) {
+        self.preview_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn run_scan_preview(&self, target_root: Option<&str>) -> Result<ScanPreviewReport, String> {
+        if self
+            .preview_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Zaten bir tarama önizlemesi çalışıyor.".to_string());
+        }
+        self.preview_cancel.store(false, Ordering::SeqCst);
+        let cb = |ev: ScanPreviewProgress| {
+            if let Ok(guard) = self.on_preview.lock() {
+                if let Some(callback) = guard.as_ref() {
+                    callback(ev);
+                }
+            }
+        };
+        let result = preview_index_scan(&self.db, target_root, &self.preview_cancel, &cb);
+        self.preview_running.store(false, Ordering::SeqCst);
+        result
     }
 
     pub fn set_progress_callback(&self, cb: ProgressCallback) {
@@ -64,10 +127,7 @@ impl IndexerService {
     }
 
     pub fn progress_snapshot(&self) -> IndexProgressEvent {
-        self.progress
-            .lock()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        self.progress.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
     pub fn get_logs(&self) -> Vec<IndexLogEntry> {
@@ -85,11 +145,24 @@ impl IndexerService {
 
     pub fn cancel_sync(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
-        self.push_log("warn", "SyncIndex", "", "Kullanıcı tarafından durdurma istendi.");
+        self.push_log(
+            "warn",
+            "SyncIndex",
+            "",
+            "Kullanıcı tarafından durdurma istendi.",
+        );
     }
 
     pub fn is_watcher_active(&self) -> bool {
         self.watcher_active.load(Ordering::Relaxed)
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        self.syncing.load(Ordering::SeqCst)
+    }
+
+    pub fn was_last_sync_cancelled(&self) -> bool {
+        self.last_cancelled.load(Ordering::SeqCst)
     }
 
     pub fn start_scheduler(self: &Arc<Self>) {
@@ -166,13 +239,8 @@ impl IndexerService {
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        match extract_text_with_reason(
-            p,
-            max_bytes,
-            settings.index_archives,
-            settings.ocr_enabled,
-            &settings.ocr_engine,
-        ) {
+        let ocr = OcrConfig::from_settings(&settings);
+        match extract_text_with_reason(p, max_bytes, settings.index_archives, &ocr) {
             ExtractionOutcome::Extracted(doc) => {
                 self.db.upsert_batch(&[FileUpsert {
                     path: path_str.clone(),
@@ -187,12 +255,15 @@ impl IndexerService {
                     encoding: doc.encoding,
                     text: doc.text,
                 }])?;
-                self.push_log("info", "Reindex", &path_str, "Dosya tekil olarak yeniden indekslendi.");
+                self.push_log(
+                    "info",
+                    "Reindex",
+                    &path_str,
+                    "Dosya tekil olarak yeniden indekslendi.",
+                );
                 Ok(true)
             }
-            ExtractionOutcome::Skipped(reason) | ExtractionOutcome::Error(reason) => {
-                Err(reason)
-            }
+            ExtractionOutcome::Skipped(reason) | ExtractionOutcome::Error(reason) => Err(reason),
         }
     }
 
@@ -215,11 +286,13 @@ impl IndexerService {
     }
 
     pub fn run_sync_blocking(&self, target_root: Option<&str>) -> Result<(), String> {
+        self.last_cancelled.store(false, Ordering::SeqCst);
         let settings = self.db.get_settings()?;
         let max_bytes = settings.max_file_size_mb.max(1) * 1024 * 1024;
-        let ocr_enabled = settings.ocr_enabled;
-        let ocr_engine = settings.ocr_engine.clone();
+        let ocr_config = OcrConfig::from_settings(&settings);
+        let ocr_enabled = ocr_config.enabled;
         let index_archives = settings.index_archives;
+        let skip_system_dirs = should_skip_system_dirs(&settings);
         let roots = self.db.list_roots()?;
 
         let active_roots: Vec<String> = roots
@@ -287,9 +360,11 @@ impl IndexerService {
             let existing = self.db.snapshot_root_files(root_path)?;
             let existing_audit = self.db.snapshot_root_audit(root_path)?;
             let mut seen_paths_lower: HashSet<String> = HashSet::new();
-            let mut pending_parse: Vec<(PathBuf, String, String, u64, i64, i64)> = Vec::new();
+            let mut pending_parse: Vec<PendingParseItem> = Vec::with_capacity(64);
             let mut audit_skips: Vec<FileAuditEntry> = Vec::new();
             let now_ms = chrono::Utc::now().timestamp_millis();
+            let skip_system_for_root = skip_system_dirs && is_drive_root(root);
+            let mut root_parse_total = 0usize;
 
             let walker = WalkDir::new(root)
                 .follow_links(false)
@@ -299,6 +374,9 @@ impl IndexerService {
                         return true;
                     }
                     let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+                    if skip_system_for_root && is_system_excluded_rel(rel) {
+                        return false;
+                    }
                     !is_excluded_path(rel, &settings)
                 });
 
@@ -311,6 +389,9 @@ impl IndexerService {
                 }
                 let p = entry.path();
                 let rel = p.strip_prefix(root).unwrap_or(p);
+                if skip_system_for_root && is_system_excluded_rel(rel) {
+                    continue;
+                }
                 let full_path = p.to_string_lossy().to_string();
                 let name = p
                     .file_name()
@@ -442,11 +523,16 @@ impl IndexerService {
                             && (category == "image"
                                 || reason.contains("OCR")
                                 || matches!(ext.as_str(), "pdf" | "docx" | "xlsx" | "pptx"));
+                        // Eski sürümde OCR kapalıyken atlanan taranmış PDF'leri yeni OCR akışıyla bir kez yeniden dene
+                        let pdf_ocr_retry =
+                            ext == "pdf" && reason.contains("PDF metin katmanı yok");
                         let archive_just_enabled =
                             index_archives && category == "archive" && reason.contains("Arşiv");
-                        let size_limit_raised = reason.contains("boyut sınırını") && size <= max_bytes;
+                        let size_limit_raised =
+                            reason.contains("boyut sınırını") && size <= max_bytes;
                         let newly_supported = reason.contains("Desteklenmeyen dosya türü");
                         if !ocr_just_enabled
+                            && !pdf_ocr_retry
                             && !archive_just_enabled
                             && !size_limit_raised
                             && !newly_supported
@@ -458,16 +544,37 @@ impl IndexerService {
                 }
 
                 let created_at = meta_ctime_ms(&meta);
-                pending_parse.push((
-                    p.to_path_buf(),
+                pending_parse.push(PendingParseItem {
+                    path: p.to_path_buf(),
                     ext,
-                    category.to_string(),
+                    category: category.to_string(),
                     size,
                     last_modify,
                     created_at,
-                ));
+                });
 
-                if total_scanned % 250 == 0 {
+                // Bellek kullanımını sınırlı tut: grup dolunca hemen ayrıştır ve yaz.
+                if pending_parse.len() >= PARSE_BATCH_SIZE
+                    && !self.cancel_requested.load(Ordering::Relaxed)
+                {
+                    let batch = std::mem::take(&mut pending_parse);
+                    root_parse_total += batch.len();
+                    self.process_parse_batch(
+                        batch,
+                        root_path,
+                        total_scanned,
+                        total_removed,
+                        max_bytes,
+                        index_archives,
+                        &ocr_config,
+                        now_ms,
+                        &mut total_processed,
+                        &mut total_indexed,
+                        &mut total_skipped,
+                    );
+                }
+
+                if total_scanned.is_multiple_of(250) {
                     self.emit_progress(IndexProgressEvent {
                         phase: IndexPhase::ScanFile,
                         root_path: root_path.clone(),
@@ -476,8 +583,8 @@ impl IndexerService {
                         indexed_count: total_indexed,
                         skipped_count: total_skipped,
                         removed_count: total_removed,
-                        processed_count: 0,
-                        total_estimated: pending_parse.len(),
+                        processed_count: total_processed,
+                        total_estimated: total_processed + pending_parse.len(),
                         running: true,
                         message: format!("Taranıyor: {total_scanned} dosya incelendi"),
                     });
@@ -516,278 +623,40 @@ impl IndexerService {
                 total_removed += self.db.delete_by_fids(&removed_fids)?;
             }
 
-            let _ = self
-                .db
-                .prune_missing_audit_for_root(root_path, &seen_paths_lower);
+            if !self.cancel_requested.load(Ordering::Relaxed) {
+                let _ = self
+                    .db
+                    .prune_missing_audit_for_root(root_path, &seen_paths_lower);
+            }
 
-            let total_to_parse = pending_parse.len();
+            if !pending_parse.is_empty() && !self.cancel_requested.load(Ordering::Relaxed) {
+                let batch = std::mem::take(&mut pending_parse);
+                root_parse_total += batch.len();
+                self.process_parse_batch(
+                    batch,
+                    root_path,
+                    total_scanned,
+                    total_removed,
+                    max_bytes,
+                    index_archives,
+                    &ocr_config,
+                    now_ms,
+                    &mut total_processed,
+                    &mut total_indexed,
+                    &mut total_skipped,
+                );
+            }
+            pending_parse.clear();
+
             self.push_log(
                 "info",
                 "ParseFile",
                 root_path,
                 &format!(
-                    "Tarama tamamlandı: {total_scanned} dosya görüldü, {total_to_parse} yeni/değişmiş dosya işlenecek."
+                    "Tarama tamamlandı: {total_scanned} dosya görüldü, {root_parse_total} yeni/değişmiş dosya işlendi."
                 ),
             );
 
-            let done_counter = AtomicUsize::new(0);
-            if total_to_parse > 0 {
-                enum ChunkOutcome {
-                    Upsert(FileUpsert),
-                    Audit(FileAuditEntry),
-                }
-
-                let (res_tx, res_rx) = mpsc::channel::<ChunkOutcome>();
-                let cancel_flag = &self.cancel_requested;
-                let indexed_live = AtomicUsize::new(total_indexed);
-                let skipped_live = AtomicUsize::new(total_skipped);
-
-                std::thread::scope(|s| {
-                    s.spawn(|| {
-                        let res_tx = res_tx;
-                        pending_parse
-                            .par_iter()
-                            .for_each(|(path, ext, category, size, last_modify, created_at)| {
-                                if cancel_flag.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let full = path.to_string_lossy().to_string();
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                let dir = path
-                                    .parent()
-                                    .map(|d| d.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-
-                                if *size > 16 * 1024 * 1024 {
-                                    let mb = *size / (1024 * 1024);
-                                    self.emit_progress(IndexProgressEvent {
-                                        phase: IndexPhase::ParseFile,
-                                        root_path: root_path.clone(),
-                                        current_file: full.clone(),
-                                        scanned_count: total_scanned,
-                                        indexed_count: indexed_live.load(Ordering::Relaxed),
-                                        skipped_count: skipped_live.load(Ordering::Relaxed),
-                                        removed_count: total_removed,
-                                        processed_count: total_processed
-                                            + done_counter.load(Ordering::Relaxed),
-                                        total_estimated: total_to_parse,
-                                        running: true,
-                                        message: format!("Büyük dosya okunuyor ({mb} MB): {name}"),
-                                    });
-                                }
-
-                                let outcome = extract_text_with_reason(
-                                    path,
-                                    max_bytes,
-                                    index_archives,
-                                    ocr_enabled,
-                                    &ocr_engine,
-                                );
-                                let done_now = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-
-                                match outcome {
-                                    ExtractionOutcome::Extracted(doc) => {
-                                        if doc.encoding.contains("OCR") {
-                                            self.push_log(
-                                                "info",
-                                                "OCR",
-                                                &full,
-                                                &format!("OCR başarılı ({})", doc.encoding),
-                                            );
-                                        }
-                                        if *size > 16 * 1024 * 1024 {
-                                            self.push_log(
-                                                "info",
-                                                "LargeFile",
-                                                &full,
-                                                &format!(
-                                                    "Büyük dosya çıkarıldı ({} MB, {})",
-                                                    *size / (1024 * 1024),
-                                                    doc.encoding
-                                                ),
-                                            );
-                                        }
-                                        self.emit_progress(IndexProgressEvent {
-                                            phase: IndexPhase::ParseFile,
-                                            root_path: root_path.clone(),
-                                            current_file: full.clone(),
-                                            scanned_count: total_scanned,
-                                            indexed_count: indexed_live.load(Ordering::Relaxed),
-                                            skipped_count: skipped_live.load(Ordering::Relaxed),
-                                            removed_count: total_removed,
-                                            processed_count: total_processed + done_now,
-                                            total_estimated: total_to_parse,
-                                            running: true,
-                                            message: format!(
-                                                "Metin çıkarılıyor ({}/{total_to_parse}): {name}",
-                                                done_now
-                                            ),
-                                        });
-                                        let _ = res_tx.send(ChunkOutcome::Upsert(FileUpsert {
-                                            path: full,
-                                            name,
-                                            dir,
-                                            ext: ext.clone(),
-                                            category: category.clone(),
-                                            size: *size,
-                                            last_modify: *last_modify,
-                                            created_at: *created_at,
-                                            line_count: doc.line_count,
-                                            encoding: doc.encoding,
-                                            text: doc.text,
-                                        }));
-                                    }
-                                    ExtractionOutcome::Skipped(reason) => {
-                                        self.push_log("warn", "ParseFile", &full, &reason);
-                                        self.emit_progress(IndexProgressEvent {
-                                            phase: IndexPhase::ParseFile,
-                                            root_path: root_path.clone(),
-                                            current_file: full.clone(),
-                                            scanned_count: total_scanned,
-                                            indexed_count: indexed_live.load(Ordering::Relaxed),
-                                            skipped_count: skipped_live.load(Ordering::Relaxed),
-                                            removed_count: total_removed,
-                                            processed_count: total_processed + done_now,
-                                            total_estimated: total_to_parse,
-                                            running: true,
-                                            message: format!(
-                                                "Atlandı ({}/{total_to_parse}): {name}",
-                                                done_now
-                                            ),
-                                        });
-                                        let _ = res_tx.send(ChunkOutcome::Audit(FileAuditEntry {
-                                            path: full,
-                                            name,
-                                            ext: ext.clone(),
-                                            category: category.clone(),
-                                            size: *size,
-                                            last_modify: *last_modify,
-                                            ocr_used: ocr_enabled,
-                                            status: "skipped".to_string(),
-                                            reason,
-                                            updated_at: now_ms,
-                                        }));
-                                    }
-                                    ExtractionOutcome::Error(reason) => {
-                                        self.push_log("error", "ParseFile", &full, &reason);
-                                        self.emit_progress(IndexProgressEvent {
-                                            phase: IndexPhase::ParseFile,
-                                            root_path: root_path.clone(),
-                                            current_file: full.clone(),
-                                            scanned_count: total_scanned,
-                                            indexed_count: indexed_live.load(Ordering::Relaxed),
-                                            skipped_count: skipped_live.load(Ordering::Relaxed),
-                                            removed_count: total_removed,
-                                            processed_count: total_processed + done_now,
-                                            total_estimated: total_to_parse,
-                                            running: true,
-                                            message: format!(
-                                                "Hata ({}/{total_to_parse}): {name}",
-                                                done_now
-                                            ),
-                                        });
-                                        let _ = res_tx.send(ChunkOutcome::Audit(FileAuditEntry {
-                                            path: full,
-                                            name,
-                                            ext: ext.clone(),
-                                            category: category.clone(),
-                                            size: *size,
-                                            last_modify: *last_modify,
-                                            ocr_used: ocr_enabled,
-                                            status: "error".to_string(),
-                                            reason,
-                                            updated_at: now_ms,
-                                        }));
-                                    }
-                                }
-                            });
-                        drop(res_tx);
-                    });
-
-                    let mut batch_upserts: Vec<FileUpsert> = Vec::new();
-                    let mut batch_audits: Vec<FileAuditEntry> = Vec::new();
-                    let mut batch_bytes = 0usize;
-                    let mut last_flush = Instant::now();
-
-                    loop {
-                        let item_opt = match res_rx.recv_timeout(Duration::from_millis(250)) {
-                            Ok(it) => Some(it),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        };
-
-                        if let Some(item) = item_opt {
-                            match item {
-                                ChunkOutcome::Upsert(u) => {
-                                    batch_bytes += u.text.len();
-                                    batch_upserts.push(u);
-                                }
-                                ChunkOutcome::Audit(a) => {
-                                    skipped_live.fetch_add(1, Ordering::Relaxed);
-                                    batch_audits.push(a);
-                                }
-                            }
-                        }
-
-                        let flush_audits = batch_audits.len() >= 25
-                            || (!batch_audits.is_empty()
-                                && last_flush.elapsed() >= Duration::from_millis(400));
-                        if flush_audits {
-                            let _ = self.db.upsert_audit_batch(&batch_audits);
-                            batch_audits.clear();
-                        }
-
-                        let flush_upserts = batch_upserts.len() >= 4
-                            || batch_bytes >= 2 * 1024 * 1024
-                            || (!batch_upserts.is_empty()
-                                && last_flush.elapsed() >= Duration::from_millis(400));
-                        if flush_upserts {
-                            self.emit_progress(IndexProgressEvent {
-                                phase: IndexPhase::TextIndex,
-                                root_path: root_path.clone(),
-                                current_file: batch_upserts
-                                    .last()
-                                    .map(|b| b.path.clone())
-                                    .unwrap_or_default(),
-                                scanned_count: total_scanned,
-                                indexed_count: indexed_live.load(Ordering::Relaxed),
-                                skipped_count: skipped_live.load(Ordering::Relaxed),
-                                removed_count: total_removed,
-                                processed_count: total_processed
-                                    + done_counter.load(Ordering::Relaxed),
-                                total_estimated: total_to_parse,
-                                running: true,
-                                message: format!(
-                                    "FTS5 indeksine kaydediliyor ({} dosya)...",
-                                    batch_upserts.len()
-                                ),
-                            });
-                            if let Ok(n) = self.db.upsert_batch(&batch_upserts) {
-                                indexed_live.fetch_add(n, Ordering::Relaxed);
-                            }
-                            batch_upserts.clear();
-                            batch_bytes = 0;
-                            last_flush = Instant::now();
-                        }
-                    }
-
-                    if !batch_audits.is_empty() {
-                        let _ = self.db.upsert_audit_batch(&batch_audits);
-                    }
-                    if !batch_upserts.is_empty() {
-                        if let Ok(n) = self.db.upsert_batch(&batch_upserts) {
-                            indexed_live.fetch_add(n, Ordering::Relaxed);
-                        }
-                    }
-                });
-                total_indexed = indexed_live.into_inner();
-                total_skipped = skipped_live.into_inner();
-            }
-
-            total_processed += total_to_parse;
             if !self.cancel_requested.load(Ordering::Relaxed) {
                 self.db.mark_root_synced(root_path)?;
             }
@@ -795,10 +664,9 @@ impl IndexerService {
         }
 
         let cancelled = self.cancel_requested.load(Ordering::Relaxed);
+        self.last_cancelled.store(cancelled, Ordering::SeqCst);
         let summary = if cancelled {
-            format!(
-                "Durduruldu: {total_indexed} yeni/güncel kaydedildi, {total_skipped} atlandı"
-            )
+            format!("Durduruldu: {total_indexed} yeni/güncel kaydedildi, {total_skipped} atlandı")
         } else {
             format!(
                 "Senkronizasyon tamamlandı: {total_scanned} tarandı, {total_indexed} indekslendi, {total_skipped} atlandı, {total_removed} silindi"
@@ -823,20 +691,293 @@ impl IndexerService {
         Ok(())
     }
 
-    pub fn restart_watcher(self: &Arc<Self>) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn process_parse_batch(
+        &self,
+        items: Vec<PendingParseItem>,
+        root_path: &str,
+        total_scanned: usize,
+        total_removed: usize,
+        max_bytes: u64,
+        index_archives: bool,
+        ocr: &OcrConfig,
+        now_ms: i64,
+        total_processed: &mut usize,
+        total_indexed: &mut usize,
+        total_skipped: &mut usize,
+    ) {
+        if items.is_empty() || self.cancel_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut items = items;
+        if ocr.pdf_priority {
+            // Taranmış PDF'leri grup içinde önce işle (öncelikli OCR kuyruğu)
+            items.sort_by_key(|it| if it.ext == "pdf" { 0u8 } else { 1u8 });
+        }
+        let total_to_parse = items.len();
+        let done_counter = AtomicUsize::new(0);
+        // Sınırlı kanal: üreticiler, yazıcı yetişemediğinde bloke olur (bellek sınırlı kalır).
+        let (res_tx, res_rx) = mpsc::sync_channel::<ChunkOutcome>(PARSE_CHANNEL_CAPACITY);
+        let cancel_flag = &self.cancel_requested;
+        let indexed_live = AtomicUsize::new(*total_indexed);
+        let skipped_live = AtomicUsize::new(*total_skipped);
+        let base_processed = *total_processed;
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let res_tx = res_tx;
+                items.par_iter().for_each(|item| {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let path = &item.path;
+                    let ext = &item.ext;
+                    let category = &item.category;
+                    let size = item.size;
+                    let last_modify = item.last_modify;
+                    let created_at = item.created_at;
+                    let full = path.to_string_lossy().to_string();
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let dir = path
+                        .parent()
+                        .map(|d| d.to_string_lossy().to_string())
+                        .unwrap_or_default();
+
+                    if size > 16 * 1024 * 1024 {
+                        let mb = size / (1024 * 1024);
+                        self.emit_progress(IndexProgressEvent {
+                            phase: IndexPhase::ParseFile,
+                            root_path: root_path.to_string(),
+                            current_file: full.clone(),
+                            scanned_count: total_scanned,
+                            indexed_count: indexed_live.load(Ordering::Relaxed),
+                            skipped_count: skipped_live.load(Ordering::Relaxed),
+                            removed_count: total_removed,
+                            processed_count: base_processed + done_counter.load(Ordering::Relaxed),
+                            total_estimated: total_to_parse,
+                            running: true,
+                            message: format!("Büyük dosya okunuyor ({mb} MB): {name}"),
+                        });
+                    }
+
+                    let outcome = extract_text_with_reason(path, max_bytes, index_archives, ocr);
+                    let done_now = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    match outcome {
+                        ExtractionOutcome::Extracted(doc) => {
+                            if doc.encoding.contains("OCR") {
+                                self.push_log(
+                                    "info",
+                                    "OCR",
+                                    &full,
+                                    &format!("OCR başarılı ({})", doc.encoding),
+                                );
+                            }
+                            if size > 16 * 1024 * 1024 {
+                                self.push_log(
+                                    "info",
+                                    "LargeFile",
+                                    &full,
+                                    &format!(
+                                        "Büyük dosya çıkarıldı ({} MB, {})",
+                                        size / (1024 * 1024),
+                                        doc.encoding
+                                    ),
+                                );
+                            }
+                            self.emit_progress(IndexProgressEvent {
+                                phase: IndexPhase::ParseFile,
+                                root_path: root_path.to_string(),
+                                current_file: full.clone(),
+                                scanned_count: total_scanned,
+                                indexed_count: indexed_live.load(Ordering::Relaxed),
+                                skipped_count: skipped_live.load(Ordering::Relaxed),
+                                removed_count: total_removed,
+                                processed_count: base_processed + done_now,
+                                total_estimated: total_to_parse,
+                                running: true,
+                                message: format!(
+                                    "Metin çıkarılıyor ({}/{total_to_parse}): {name}",
+                                    done_now
+                                ),
+                            });
+                            let _ = res_tx.send(ChunkOutcome::Upsert(FileUpsert {
+                                path: full,
+                                name,
+                                dir,
+                                ext: ext.clone(),
+                                category: category.clone(),
+                                size,
+                                last_modify,
+                                created_at,
+                                line_count: doc.line_count,
+                                encoding: doc.encoding,
+                                text: doc.text,
+                            }));
+                        }
+                        ExtractionOutcome::Skipped(reason) => {
+                            self.push_log("warn", "ParseFile", &full, &reason);
+                            self.emit_progress(IndexProgressEvent {
+                                phase: IndexPhase::ParseFile,
+                                root_path: root_path.to_string(),
+                                current_file: full.clone(),
+                                scanned_count: total_scanned,
+                                indexed_count: indexed_live.load(Ordering::Relaxed),
+                                skipped_count: skipped_live.load(Ordering::Relaxed),
+                                removed_count: total_removed,
+                                processed_count: base_processed + done_now,
+                                total_estimated: total_to_parse,
+                                running: true,
+                                message: format!("Atlandı ({}/{total_to_parse}): {name}", done_now),
+                            });
+                            let _ = res_tx.send(ChunkOutcome::Audit(FileAuditEntry {
+                                path: full,
+                                name,
+                                ext: ext.clone(),
+                                category: category.clone(),
+                                size,
+                                last_modify,
+                                ocr_used: ocr.enabled,
+                                status: "skipped".to_string(),
+                                reason,
+                                updated_at: now_ms,
+                            }));
+                        }
+                        ExtractionOutcome::Error(reason) => {
+                            self.push_log("error", "ParseFile", &full, &reason);
+                            self.emit_progress(IndexProgressEvent {
+                                phase: IndexPhase::ParseFile,
+                                root_path: root_path.to_string(),
+                                current_file: full.clone(),
+                                scanned_count: total_scanned,
+                                indexed_count: indexed_live.load(Ordering::Relaxed),
+                                skipped_count: skipped_live.load(Ordering::Relaxed),
+                                removed_count: total_removed,
+                                processed_count: base_processed + done_now,
+                                total_estimated: total_to_parse,
+                                running: true,
+                                message: format!("Hata ({}/{total_to_parse}): {name}", done_now),
+                            });
+                            let _ = res_tx.send(ChunkOutcome::Audit(FileAuditEntry {
+                                path: full,
+                                name,
+                                ext: ext.clone(),
+                                category: category.clone(),
+                                size,
+                                last_modify,
+                                ocr_used: ocr.enabled,
+                                status: "error".to_string(),
+                                reason,
+                                updated_at: now_ms,
+                            }));
+                        }
+                    }
+                });
+                drop(res_tx);
+            });
+
+            let mut batch_upserts: Vec<FileUpsert> = Vec::new();
+            let mut batch_audits: Vec<FileAuditEntry> = Vec::new();
+            let mut batch_bytes = 0usize;
+            let mut last_flush = Instant::now();
+
+            loop {
+                let item_opt = match res_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(it) => Some(it),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+
+                if let Some(item) = item_opt {
+                    match item {
+                        ChunkOutcome::Upsert(u) => {
+                            batch_bytes += u.text.len();
+                            batch_upserts.push(u);
+                        }
+                        ChunkOutcome::Audit(a) => {
+                            skipped_live.fetch_add(1, Ordering::Relaxed);
+                            batch_audits.push(a);
+                        }
+                    }
+                }
+
+                let flush_audits = batch_audits.len() >= 25
+                    || (!batch_audits.is_empty()
+                        && last_flush.elapsed() >= Duration::from_millis(400));
+                if flush_audits {
+                    let _ = self.db.upsert_audit_batch(&batch_audits);
+                    batch_audits.clear();
+                }
+
+                let flush_upserts = batch_upserts.len() >= 4
+                    || batch_bytes >= 2 * 1024 * 1024
+                    || (!batch_upserts.is_empty()
+                        && last_flush.elapsed() >= Duration::from_millis(400));
+                if flush_upserts {
+                    self.emit_progress(IndexProgressEvent {
+                        phase: IndexPhase::TextIndex,
+                        root_path: root_path.to_string(),
+                        current_file: batch_upserts
+                            .last()
+                            .map(|b| b.path.clone())
+                            .unwrap_or_default(),
+                        scanned_count: total_scanned,
+                        indexed_count: indexed_live.load(Ordering::Relaxed),
+                        skipped_count: skipped_live.load(Ordering::Relaxed),
+                        removed_count: total_removed,
+                        processed_count: base_processed + done_counter.load(Ordering::Relaxed),
+                        total_estimated: total_to_parse,
+                        running: true,
+                        message: format!(
+                            "FTS5 indeksine kaydediliyor ({} dosya)...",
+                            batch_upserts.len()
+                        ),
+                    });
+                    if let Ok(n) = self.db.upsert_batch(&batch_upserts) {
+                        indexed_live.fetch_add(n, Ordering::Relaxed);
+                    }
+                    batch_upserts.clear();
+                    batch_bytes = 0;
+                    last_flush = Instant::now();
+                }
+            }
+
+            if !batch_audits.is_empty() {
+                let _ = self.db.upsert_audit_batch(&batch_audits);
+            }
+            if !batch_upserts.is_empty() {
+                if let Ok(n) = self.db.upsert_batch(&batch_upserts) {
+                    indexed_live.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+        });
+
+        *total_indexed = indexed_live.into_inner();
+        *total_skipped = skipped_live.into_inner();
+        *total_processed += total_to_parse;
+    }
+
+    pub fn stop_watcher(&self) {
         if let Ok(mut guard) = self.watcher_handle.lock() {
             if let Some(old) = guard.take() {
                 let _ = old.stop_tx.send(());
             }
         }
         self.watcher_active.store(false, Ordering::Relaxed);
+    }
+
+    pub fn restart_watcher(self: &Arc<Self>) -> Result<(), String> {
+        self.stop_watcher();
 
         let settings = self.db.get_settings()?;
         if !settings.watch_enabled {
             return Ok(());
         }
 
-        let roots: Vec<PathBuf> = self
+        let all_roots: Vec<PathBuf> = self
             .db
             .list_roots()?
             .into_iter()
@@ -844,6 +985,24 @@ impl IndexerService {
             .map(|r| PathBuf::from(r.path))
             .filter(|p| p.exists())
             .collect();
+        // Sürücü köklerinde (C:\, D:\ ...) özyinelemeli izleyici çok maliyetlidir;
+        // bu kökler için manuel Eşitle (F5) veya zamanlanmış eşitleme kullanılır.
+        let skipped_drive_roots = all_roots.iter().filter(|p| is_drive_root(p)).count();
+        let roots: Vec<PathBuf> = all_roots
+            .into_iter()
+            .filter(|p| !is_drive_root(p))
+            .collect();
+
+        if skipped_drive_roots > 0 {
+            self.push_log(
+                "info",
+                "Watcher",
+                "",
+                &format!(
+                    "{skipped_drive_roots} sürücü kökü canlı izlemeye dahil edilmedi; bu kökler için Eşitle (F5) veya zamanlanmış tarama kullanılır."
+                ),
+            );
+        }
 
         if roots.is_empty() {
             return Ok(());
@@ -889,7 +1048,8 @@ impl IndexerService {
                     Ok(Err(_)) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Some(t) = last_event_at {
-                            if t.elapsed() >= Duration::from_millis(600) && !dirty_paths.is_empty() {
+                            if t.elapsed() >= Duration::from_millis(600) && !dirty_paths.is_empty()
+                            {
                                 let batch_paths: Vec<PathBuf> = dirty_paths.drain().collect();
                                 last_event_at = None;
                                 process_watcher_batch(&db, &svc, &batch_paths);
@@ -914,6 +1074,25 @@ impl IndexerService {
     fn emit_progress(&self, ev: IndexProgressEvent) {
         if let Ok(mut guard) = self.progress.lock() {
             *guard = ev.clone();
+        }
+        // Arayüzün donmaması için ilerleme olaylarını saniyede ~8 kez ile sınırla.
+        // Aşama değişimleri ve işlem sonu (running=false) her zaman anında iletilir.
+        let should_emit = if !ev.running {
+            true
+        } else if let Ok(mut last) = self.last_progress_emit.lock() {
+            let send = match last.as_ref() {
+                Some((t, phase)) => *phase != ev.phase || t.elapsed() >= Duration::from_millis(120),
+                None => true,
+            };
+            if send {
+                *last = Some((Instant::now(), ev.phase.clone()));
+            }
+            send
+        } else {
+            true
+        };
+        if !should_emit {
+            return;
         }
         if let Ok(guard) = self.on_progress.lock() {
             if let Some(cb) = guard.as_ref() {
@@ -956,8 +1135,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
         .map(|r| PathBuf::from(r.path))
         .collect();
     let max_bytes = settings.max_file_size_mb.max(1) * 1024 * 1024;
-    let ocr_enabled = settings.ocr_enabled;
-    let ocr_engine = settings.ocr_engine.clone();
+    let ocr = OcrConfig::from_settings(&settings);
     let index_archives = settings.index_archives;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut upserts = Vec::new();
@@ -965,10 +1143,21 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
     let mut removed = 0usize;
 
     for p in paths {
-        let rel = root_paths
+        let matched = root_paths
             .iter()
-            .find_map(|r| p.strip_prefix(r).ok())
-            .unwrap_or(p.as_path());
+            .find_map(|r| p.strip_prefix(r).ok().map(|rel| (r.as_path(), rel)));
+        let rel = match matched {
+            Some((root, rel)) => {
+                if should_skip_system_dirs(&settings)
+                    && is_drive_root(root)
+                    && is_system_excluded_rel(rel)
+                {
+                    continue;
+                }
+                rel
+            }
+            None => p.as_path(),
+        };
         if is_excluded_path(rel, &settings) {
             continue;
         }
@@ -1000,7 +1189,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        match extract_text_with_reason(p, max_bytes, index_archives, ocr_enabled, &ocr_engine) {
+        match extract_text_with_reason(p, max_bytes, index_archives, &ocr) {
             ExtractionOutcome::Extracted(doc) => {
                 svc.push_log("info", "Watcher", &full, "Canlı izleme ile güncellendi");
                 upserts.push(FileUpsert {
@@ -1025,7 +1214,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
                     category: category.to_string(),
                     size,
                     last_modify,
-                    ocr_used: ocr_enabled,
+                    ocr_used: ocr.enabled,
                     status: "skipped".to_string(),
                     reason,
                     updated_at: now_ms,
@@ -1039,7 +1228,7 @@ fn process_watcher_batch(db: &Arc<IndexDb>, svc: &Arc<IndexerService>, paths: &[
                     category: category.to_string(),
                     size,
                     last_modify,
-                    ocr_used: ocr_enabled,
+                    ocr_used: ocr.enabled,
                     status: "error".to_string(),
                     reason,
                     updated_at: now_ms,
@@ -1120,7 +1309,7 @@ pub fn format_export_report(
         }
         _ => {
             let mut out = format!(
-                "Anytext Report for '{}'\nMatched Files({})\n========================================\n\n",
+                "MimoScan Report for '{}'\nMatched Files({})\n========================================\n\n",
                 query,
                 records.len()
             );
@@ -1148,12 +1337,16 @@ mod tests {
     #[test]
     fn syncs_folder_and_detects_updates_deletions_and_audit_reasons() {
         let mut dir = std::env::temp_dir();
-        dir.push(format!("anytext_sync_dir_{}", std::process::id()));
+        dir.push(format!("mimoscan_sync_dir_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("node_modules")).unwrap();
 
-        std::fs::write(dir.join("notes.txt"), "Tauri masaüstü tam metin arama testi").unwrap();
+        std::fs::write(
+            dir.join("notes.txt"),
+            "Tauri masaüstü tam metin arama testi",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("src\\engine.rs"),
             "pub fn search_fts5() { println!(\"hızlı\"); }",
@@ -1164,7 +1357,7 @@ mod tests {
         std::fs::write(dir.join("node_modules\\ignored.js"), "should be excluded").unwrap();
 
         let mut db_path = std::env::temp_dir();
-        db_path.push(format!("anytext_sync_db_{}.db", std::process::id()));
+        db_path.push(format!("mimoscan_sync_db_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db_path);
 
         let db = Arc::new(IndexDb::open(db_path.clone()).unwrap());

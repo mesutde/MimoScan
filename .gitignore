@@ -7,6 +7,7 @@ dist-ssr/
 # Rust / Tauri build artifacts (releases are uploaded to GitHub Releases)
 src-tauri/target/
 target/
+src-tauri/gen/schemas/
 
 # User index databases, logs, locks & personal search data (NEVER commit!)
 AnytextIndex/
@@ -16,6 +17,7 @@ MimoScanIndex/
 *.db-shm
 *.db-journal
 *.lock
+!src-tauri/Cargo.lock
 *.log
 
 # OS & Editor temporary files

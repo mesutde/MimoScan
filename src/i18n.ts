@@ -2,7 +2,8 @@ export type Lang = "tr" | "en";
 
 export function detectDefaultLang(): Lang {
   try {
-    const saved = localStorage.getItem("anytext-lang");
+    const saved =
+      localStorage.getItem("mimoscan-lang") ?? localStorage.getItem("anytext-lang");
     if (saved === "tr" || saved === "en") return saved;
   } catch {
     // ignore
@@ -15,10 +16,11 @@ export function detectDefaultLang(): Lang {
 
 export const TRANSLATIONS = {
   tr: {
-    appTitle: "MimoScan v0.6.0 — Yerel Tam Metin Arama",
+    appTitle: `MimoScan v${__APP_VERSION__} — Yerel Tam Metin Arama`,
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Motoru",
     searchPlaceholder:
       'Ara (Ctrl+K)... örn: mesut,, demirci veya name:rehber "ifade"',
+    searchBtn: "Ara",
     regexPlaceholder: "Regex deseni girin... örn: 0505[\\s-]330|demirci",
     nameOnlyLabel: "Ad / Yol",
     nameOnlyHint: "Yalnızca dosya adı ve klasör yolunda ara (Everything modu)",
@@ -125,7 +127,20 @@ export const TRANSLATIONS = {
       `${files} dosya (${size}) aramaya hazır. İndeks klasörü: ${dir}`,
     addFirstFolder: "İlk Klasörü Ekle ve İndeksle",
     exampleTitle: "Örnek Sorgular (Çift virgül ,,, name:, .UDF veya Büyük Dosya destekli)",
+    resultsFilterPlaceholder: "Sonuçlarda filtrele... (Ctrl+Shift+F)",
+    resultFilterEmpty: "Bu filtreye uyan sonuç bulunamadı.",
+    resultFilterCount: (shown: number, total: number) =>
+      `${total} sonuçtan ${shown} tanesi gösteriliyor`,
+    suggestionsTitle: "Arama Önerileri",
+    suggestionKindSmart: "Akıllı",
+    suggestionKindHistory: "Geçmiş",
+    suggestionKindSaved: "Kayıtlı",
+    suggestionKindFile: "Dosya",
     searching: "Aranıyor...",
+    searchingProgressHint: "Sonuçlar hazırlanıyor, lütfen bekleyin...",
+    searchingProgressDetail: (scanned: number, total: number, matched: number) =>
+      `${total.toLocaleString("tr-TR")} dosyadan ${scanned.toLocaleString("tr-TR")} tanesi tarandı • ${matched.toLocaleString("tr-TR")} eşleşme bulundu`,
+    searchCancelledToast: "Arama iptal edildi.",
     noResults: (q: string) => `"${q}" için eşleşen belge bulunamadı.`,
     noResultsHint:
       "Filtreleri sıfırlamayı, Ad/Yol modunu, OCR açmayı veya Eşitle ile taramayı deneyin.",
@@ -191,12 +206,117 @@ export const TRANSLATIONS = {
     shortcutCreatedMsg: (p: string) => `Masaüstü kısayolu oluşturuldu: ${p}`,
     rootsIntro:
       "Seçilen klasörler arka planda taranır, SQLite FTS5 + Zstd sıkıştırma ile indekslenir ve yalnızca yeni/değişmiş dosyalar güncellenir.",
+    maintenanceBtn: "Bakım / Yedek",
+    maintenanceTitle: "İndeks Bakımı, Yedekleme ve Bütünlük Kontrolü",
+    maintenanceIntro:
+      "İndeks veritabanınızın sağlığını kontrol edin, FTS5 indeksini optimize edip sıkıştırın veya güvenli bir yedek alın. Bu işlemler indekslenmiş verilerinizi silmez.",
+    maintenanceDbFileLabel: "Aktif veritabanı dosyası:",
+    maintenanceSize: "Boyut:",
+    checkIntegrityBtn: "Bütünlüğü Kontrol Et",
+    optimizeIndexBtn: "Optimize Et ve Sıkıştır",
+    backupIndexBtn: "Yedek Al (.db)",
+    checkingIntegrity: "Kontrol ediliyor...",
+    optimizingIndex: "Optimize ediliyor...",
+    backingUpIndex: "Yedek alınıyor...",
+    integrityOk: "İndeks sağlıklı",
+    integrityFailed: "İndekste sorun bulundu",
+    integrityCounts: (files: number, fts: number, raw: number) =>
+      `Dosya kaydı: ${files.toLocaleString("tr-TR")} • FTS5 kaydı: ${fts.toLocaleString("tr-TR")} • Ham metin kaydı: ${raw.toLocaleString("tr-TR")}`,
+    optimizeDoneTitle: "Optimize tamamlandı",
+    optimizeDone: (before: string, after: string, freed: string) =>
+      `${before} → ${after} (kazanılan: ${freed})`,
+    backupDoneTitle: "Yedek oluşturuldu",
+    backupDone: (path: string, size: string) => `${path} (${size})`,
+    restoreBtn: "Yedekten Geri Yükle",
+    restoringIndex: "Geri yükleniyor...",
+    validatingBackup: "Yedek doğrulanıyor...",
+    restoreConfirmTitle: "İndeks yedekten geri yüklensin mi?",
+    restoreConfirmMsg: (path: string, files: number, roots: number) =>
+      `"${path}" yedeği geri yüklenecek (${files.toLocaleString("tr-TR")} dosya, ${roots} kök). Mevcut indeksiniz değiştirilecek; işlem öncesi otomatik güvenlik yedeği alınacak. Devam edilsin mi?`,
+    restoreDoneTitle: "Geri yükleme tamamlandı",
+    restoreDone: (files: number, roots: number, ms: number, safety?: string | null) =>
+      `${files.toLocaleString("tr-TR")} dosya ve ${roots} kök geri yüklendi (${ms} ms).${
+        safety ? ` Önceki indeksin güvenlik yedeği: ${safety}` : ""
+      }`,
+    rebuildBtn: "İndeksi Yeniden Oluştur",
+    rebuildingIndex: "Yeniden oluşturuluyor...",
+    rebuildConfirmTitle: "İndeks sıfırdan yeniden oluşturulsun mu?",
+    rebuildConfirmMsg:
+      "Tüm indekslenmiş dosya ve arama verileri silinip kökleriniz baştan taranacak. Klasör kökleriniz ve ayarlarınız korunur; işlem öncesi otomatik güvenlik yedeği alınır.",
+    rebuildDoneTitle: "İndeks yeniden oluşturma başlatıldı",
+    rebuildDone: (cleared: number, ms: number, started: boolean, safety?: string | null) =>
+      `${cleared.toLocaleString("tr-TR")} eski kayıt temizlendi (${ms} ms). ${
+        started ? "Yeniden tarama arka planda başladı." : "Yeniden tarama başlatılamadı (etkin kök yok veya başka bir eşitleme sürüyor)."
+      }${safety ? ` Güvenlik yedeği: ${safety}` : ""}`,
+    maintenanceBusySyncHint:
+      "İndeksleme sürerken optimize, geri yükleme, yeniden oluşturma ve tarama önizlemesi kullanılamaz. Önce indekslemeyi durdurun.",
+    previewTitle: "Taranacakların Önizlemesi (Dry-Run)",
+    previewIntro:
+      "Hiçbir dosya indekslenmeden veya OCR yapılmadan, mevcut ayarlarınıza göre hangi dosyaların yeni, değişmiş, silinmiş ya da atlanacak olduğunu görün.",
+    previewTargetLabel: "İncelenecek kök:",
+    previewAllRoots: "Tüm etkin kökler",
+    previewStartBtn: "Taranacakları Önizle",
+    previewRunningBtn: "Taranıyor...",
+    previewCancelBtn: "Önizlemeyi İptal Et",
+    previewSummaryNew: "Yeni",
+    previewSummaryModified: "Değişmiş",
+    previewSummaryUnchanged: "Değişmemiş",
+    previewSummaryDeleted: "Silinmiş",
+    previewSummarySkipped: "Atlanacak",
+    previewSummaryBytes: "Yeni/değişmiş boyut",
+    previewSkipReasonsTitle: "Atlanma Nedenleri",
+    previewSamplesTitle: "Örnek Dosyalar (ilk 100)",
+    previewNewSamples: "Yeni dosyalar",
+    previewModifiedSamples: "Değişmiş dosyalar",
+    previewDeletedSamples: "İndeksten silinecek dosyalar",
+    previewNoCandidates: "Listelenecek dosya yok.",
+    previewCancelled: "Tarama önizlemesi iptal edildi.",
+    restoreHint:
+      "Geri yüklemek için: Uygulamayı tamamen kapatın, aldığınız yedek .db dosyasını yukarıdaki klasördeki mimoscan.db dosyasının üzerine kopyalayın ve uygulamayı yeniden başlatın. (Varsa eski mimoscan.db-wal ve mimoscan.db-shm dosyalarını silin.)",
+    drivesSectionTitle: "Sürücüler ve Tüm Bilgisayar",
+    drivesHint:
+      "Tüm bilgisayarı tek seferde indeksleyebilir veya istediğiniz sürücüyü (C:, D:, E:, F:, G: ...) tek tek ekleyebilirsiniz.",
+    indexWholePcBtn: "Tüm Bilgisayarı İndeksle",
+    confirmWholePcTitle: "Tüm bilgisayar indekslensin mi?",
+    confirmWholePcBody: (letters: string) =>
+      `${letters} sürücülerindeki desteklenen tüm dosyalar taranıp indekslenecek. Bu işlem uzun sürebilir. İptal ederseniz bu işlem için eklenen sürücüler ve indekslenen dosyalar geri alınır.`,
+    confirmDriveTitle: (letter: string) => `${letter} sürücüsü indekslensin mi?`,
+    confirmDriveBody: (path: string) =>
+      `"${path}" sürücüsündeki tüm desteklenen dosyalar taranıp indekslenecek. Bu işlem uzun sürebilir. İptal ederseniz bu sürücü indeksi geri alınır.`,
+    confirmStartBtn: "Evet, İndeksle",
+    cancelIndexing: "İptal Et",
+    overlapNestedNote: (paths: string) =>
+      `Bu kökün altında zaten kayıtlı klasörler var: ${paths}. Mevcut kökleriniz ve dosyaları korunur; üst kök kaldırılsa bile alt kökler silinmez.`,
+    overlapFolderTitle: "Klasör zaten başka bir kökün altında",
+    overlapFolderBody: (paths: string) =>
+      `Eklemek istediğiniz klasör şu mevcut köklerin altında: ${paths}. Aynı dosyalar iki kez taranabilir. Yine de eklensin mi?`,
+    overlapAcceptBtn: "Yine de Ekle",
+    cancelling: "İptal ediliyor...",
+    indexingInProgress: "İndeksleme sürüyor",
+    rollbackDoneToast: (roots: number, files: number) =>
+      `İptal edildi. ${roots} sürücü kaydı ve ${files.toLocaleString("tr-TR")} dosya indeksten geri alındı.`,
+    syncCancelledToast: "İndeksleme iptal edildi.",
+    alreadyFinishedToast:
+      "İndeksleme zaten tamamlanmıştı; sürücüler indekste bırakıldı.",
+    drivesLoading: "Sürücüler algılanıyor...",
+    noDrivesFound: "Listelenecek sürücü bulunamadı.",
+    driveAdded: "Eklendi",
+    adding: "Ekleniyor...",
+    freeSpaceLabel: "Boş alan",
+    driveTypes: {
+      fixed: "Yerel Disk",
+      removable: "Çıkarılabilir Disk",
+      network: "Ağ Sürücüsü",
+      cdrom: "CD / DVD",
+      ramdisk: "RAM Disk",
+      other: "Sürücü",
+    },
+    ocrSettingLabel:
+      "OCR ile resim dosyalarını (PNG, JPG, BMP, TIF, WEBP), taranmış PDF'leri ve DOCX/XLSX/PPTX içindeki görselleri okuyup arama verisine ekle (metin katmanı olmayan taranmış PDF'ler bu ayardan bağımsız olarak indeksleme sırasında her zaman OCR'dan geçirilir)",
     noRootsMsg:
       'Henüz klasör eklenmedi. "Klasör Ekle" ile taranacak dizinleri ekleyin.',
     lastSync: "Son eşitleme",
     pending: "Bekliyor",
-    ocrSettingLabel:
-      "OCR ile resim dosyalarını (PNG, JPG, BMP, TIF, WEBP), taranmış PDF'leri ve DOCX/XLSX/PPTX içindeki görselleri okuyup arama verisine ekle",
     ocrSectionTitle:
       "Offline OCR Motoru Seçimi (Başka PC'de İnternetsiz Çalışır)",
     ocrReady: "Hazır (Offline)",
@@ -235,6 +355,46 @@ export const TRANSLATIONS = {
     maxSizeLabel: "Maksimum Dosya Boyutu (MB) — büyük metin dosyaları için varsayılan 500 MB",
     watchSettingLabel:
       "Canlı dosya sistemi izleme (yeni eklenen / değişen dosyaları otomatik indeksle)",
+    skipSystemDirsLabel:
+      "Sürücü köklerini tararken Windows, Program Files, ProgramData gibi sistem klasörlerini atla (önerilir; sürücü köklerinde canlı izleme yerine Eşitle/zamanlanmış tarama kullanılır)",
+    exclusionProfileTitle: "Hariç Tutma Profili",
+    exclusionProfileCustom: "Özel (Kendi Kurallarım)",
+    exclusionProfileCustomDesc:
+      "Yalnızca aşağıdaki kullanıcı klasör/uzantı listeleri ve sistem klasörü anahtarı uygulanır.",
+    exclusionProfileSystemSafe: "Sistem Klasörlerini Atla (Önerilen)",
+    exclusionProfileSystemSafeDesc:
+      "Sürücü köklerinde Windows, Program Files, ProgramData atlanır; geliştirme/geçici klasörler ile çalıştırılabilir/medya uzantıları otomatik hariç tutulur.",
+    exclusionProfileDocumentsOnly: "Sadece Belgeler",
+    exclusionProfileDocumentsOnlyDesc:
+      "Sistem klasörleri ve varsayılan kurallar uygulanır; yalnızca PDF, Office, metin, veri, e-kitap, e-posta ve zihin haritası belgeleri indekslenir (kod, arşiv, resim hariç).",
+    profileChangedHint:
+      "Profil değişikliği bir sonraki Eşitle'de etkili olur. Mevcut indeksteki eski kayıtları temizlemek için Bakım → İndeksi Yeniden Oluştur'u kullanabilirsiniz.",
+    ruleTesterTitle: "Canlı Kural Testi",
+    ruleTesterPlaceholder:
+      "Örnek tam dosya yolu: C:\\Belgeler\\rapor.pdf veya C:\\Windows\\System32\\a.exe",
+    ruleTesterIncluded: "Dahil edilir",
+    ruleTesterExcluded: "Hariç tutulur",
+    ruleTesterHint:
+      "Yolun mevcut profilinize ve kurallarınıza göre taranıp taranmayacağını anında test edin. Dosyanın diskte olması gerekmez.",
+    ocrOptionsTitle: "OCR Ayrıntılı Ayarlar",
+    ocrLanguageLabel: "OCR Dili:",
+    ocrLanguageAuto: "Otomatik (Türkçe öncelikli)",
+    ocrPdfMaxPagesLabel: "Taranmış PDF için en fazla sayfa (1–500):",
+    ocrPdfPriorityLabel:
+      "Taranmış PDF'leri grup içinde önce işle (öncelikli OCR kuyruğu)",
+    skipScannedPdfOcrLabel:
+      "Taranmış PDF'lerde OCR'ı atla (yalnızca metin katmanı olan PDF'ler indekslenir)",
+    updateSectionTitle: "Güncellemeler",
+    updateCurrentVersion: (v: string) => `Mevcut sürüm: v${v}`,
+    updateCheckBtn: "Güncellemeleri Kontrol Et",
+    updateChecking: "Kontrol ediliyor...",
+    updateUpToDate: "En güncel sürümü kullanıyorsunuz.",
+    updateAvailableTitle: (v: string) => `Yeni sürüm mevcut: v${v}`,
+    updateDateLabel: "Yayın tarihi",
+    updateInstallBtn: "İndir ve Yükle (Yeniden Başlat)",
+    updateInstalling: "İndiriliyor ve yükleniyor...",
+    updateAvailableToast: (v: string) =>
+      `Yeni MimoScan sürümü mevcut: v${v}. Kurmak için Ayarlar → Güncellemeler bölümünü açın.`,
     autoSyncLabel:
       "Açılışta tüm klasörleri otomatik tara (kapalıyken yalnızca indekslenmemiş OCR dosyaları varsa tamamlanır)",
     excludedDirsLabel: "Hariç Tutulan Klasörler (virgülle ayırın)",
@@ -307,10 +467,11 @@ export const TRANSLATIONS = {
     colDetail: "Dosya / Detay",
   },
   en: {
-    appTitle: "MimoScan v0.6.0 — Local Full-Text Search",
+    appTitle: `MimoScan v${__APP_VERSION__} — Local Full-Text Search`,
     engineSub: "FTS5 (Prefix B-Tree) + Zstd Engine",
     searchPlaceholder:
       'Search (Ctrl+K)... e.g. mesut,, demirci or name:contacts "phrase"',
+    searchBtn: "Search",
     regexPlaceholder: "Enter Regex pattern... e.g. 0505[\\s-]330|demirci",
     nameOnlyLabel: "Name / Path",
     nameOnlyHint: "Search file names and paths only (Everything mode)",
@@ -417,7 +578,20 @@ export const TRANSLATIONS = {
       `${files} files (${size}) ready to search. Index folder: ${dir}`,
     addFirstFolder: "Add First Folder & Index",
     exampleTitle: "Example Queries (Double comma ,,, name:, .UDF or Large Files supported)",
+    resultsFilterPlaceholder: "Filter results... (Ctrl+Shift+F)",
+    resultFilterEmpty: "No results match this filter.",
+    resultFilterCount: (shown: number, total: number) =>
+      `Showing ${shown} of ${total} results`,
+    suggestionsTitle: "Search Suggestions",
+    suggestionKindSmart: "Smart",
+    suggestionKindHistory: "History",
+    suggestionKindSaved: "Saved",
+    suggestionKindFile: "File",
     searching: "Searching...",
+    searchingProgressHint: "Preparing results, please wait...",
+    searchingProgressDetail: (scanned: number, total: number, matched: number) =>
+      `${scanned.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} files scanned • ${matched.toLocaleString("en-US")} matches found`,
+    searchCancelledToast: "Search cancelled.",
     noResults: (q: string) => `No matching documents found for "${q}".`,
     noResultsHint:
       "Try resetting filters, Name/Path mode, enabling OCR, or clicking Sync for new files.",
@@ -482,12 +656,117 @@ export const TRANSLATIONS = {
     shortcutCreatedMsg: (p: string) => `Desktop shortcut created: ${p}`,
     rootsIntro:
       "Selected folders are scanned in the background and indexed with SQLite FTS5 + Zstd compression; only new or modified files are processed.",
+    maintenanceBtn: "Maintenance / Backup",
+    maintenanceTitle: "Index Maintenance, Backup & Integrity Check",
+    maintenanceIntro:
+      "Check the health of your index database, optimize and compact the FTS5 index, or create a safe backup. These operations never delete your indexed data.",
+    maintenanceDbFileLabel: "Active database file:",
+    maintenanceSize: "Size:",
+    checkIntegrityBtn: "Check Integrity",
+    optimizeIndexBtn: "Optimize & Compact",
+    backupIndexBtn: "Backup (.db)",
+    checkingIntegrity: "Checking...",
+    optimizingIndex: "Optimizing...",
+    backingUpIndex: "Backing up...",
+    integrityOk: "Index is healthy",
+    integrityFailed: "Problems found in the index",
+    integrityCounts: (files: number, fts: number, raw: number) =>
+      `File records: ${files.toLocaleString("en-US")} • FTS5 records: ${fts.toLocaleString("en-US")} • Raw text records: ${raw.toLocaleString("en-US")}`,
+    optimizeDoneTitle: "Optimization completed",
+    optimizeDone: (before: string, after: string, freed: string) =>
+      `${before} → ${after} (saved: ${freed})`,
+    backupDoneTitle: "Backup created",
+    backupDone: (path: string, size: string) => `${path} (${size})`,
+    restoreBtn: "Restore from Backup",
+    restoringIndex: "Restoring...",
+    validatingBackup: "Validating backup...",
+    restoreConfirmTitle: "Restore index from backup?",
+    restoreConfirmMsg: (path: string, files: number, roots: number) =>
+      `Backup "${path}" will be restored (${files.toLocaleString("en-US")} files, ${roots} roots). Your current index will be replaced; an automatic safety backup will be created first. Continue?`,
+    restoreDoneTitle: "Restore completed",
+    restoreDone: (files: number, roots: number, ms: number, safety?: string | null) =>
+      `${files.toLocaleString("en-US")} files and ${roots} roots restored (${ms} ms).${
+        safety ? ` Safety backup of previous index: ${safety}` : ""
+      }`,
+    rebuildBtn: "Rebuild Index",
+    rebuildingIndex: "Rebuilding...",
+    rebuildConfirmTitle: "Rebuild the index from scratch?",
+    rebuildConfirmMsg:
+      "All indexed file and search data will be cleared and your roots will be scanned again. Folder roots and settings are preserved; an automatic safety backup is created first.",
+    rebuildDoneTitle: "Index rebuild started",
+    rebuildDone: (cleared: number, ms: number, started: boolean, safety?: string | null) =>
+      `${cleared.toLocaleString("en-US")} old records cleared (${ms} ms). ${
+        started ? "Rescan started in the background." : "Rescan could not be started (no enabled roots or another sync is running)."
+      }${safety ? ` Safety backup: ${safety}` : ""}`,
+    maintenanceBusySyncHint:
+      "Optimize, restore, rebuild and scan preview are unavailable while indexing. Please stop indexing first.",
+    previewTitle: "Scan Preview (Dry-Run)",
+    previewIntro:
+      "See which files would be new, modified, deleted or skipped according to your current settings — without indexing anything or running OCR.",
+    previewTargetLabel: "Root to inspect:",
+    previewAllRoots: "All enabled roots",
+    previewStartBtn: "Preview What Will Be Scanned",
+    previewRunningBtn: "Scanning...",
+    previewCancelBtn: "Cancel Preview",
+    previewSummaryNew: "New",
+    previewSummaryModified: "Modified",
+    previewSummaryUnchanged: "Unchanged",
+    previewSummaryDeleted: "Deleted",
+    previewSummarySkipped: "Skipped",
+    previewSummaryBytes: "New/modified size",
+    previewSkipReasonsTitle: "Skip Reasons",
+    previewSamplesTitle: "Sample Files (first 100)",
+    previewNewSamples: "New files",
+    previewModifiedSamples: "Modified files",
+    previewDeletedSamples: "Files to remove from index",
+    previewNoCandidates: "No files to list.",
+    previewCancelled: "Scan preview cancelled.",
+    restoreHint:
+      "To restore: Close the app completely, copy your backup .db file over mimoscan.db in the folder shown above, and restart the app. (Remove any old mimoscan.db-wal and mimoscan.db-shm files if present.)",
+    drivesSectionTitle: "Drives & Entire PC",
+    drivesHint:
+      "Index the whole computer at once or add individual drives (C:, D:, E:, F:, G:, ...) separately.",
+    indexWholePcBtn: "Index Entire PC",
+    confirmWholePcTitle: "Index the entire computer?",
+    confirmWholePcBody: (letters: string) =>
+      `All supported files on drives ${letters} will be scanned and indexed. This may take a long time. If you cancel, the drives added for this operation and the indexed files will be rolled back.`,
+    confirmDriveTitle: (letter: string) => `Index drive ${letter}?`,
+    confirmDriveBody: (path: string) =>
+      `All supported files on "${path}" will be scanned and indexed. This may take a long time. If you cancel, this drive index will be rolled back.`,
+    confirmStartBtn: "Yes, Index",
+    cancelIndexing: "Cancel",
+    overlapNestedNote: (paths: string) =>
+      `There are already registered folders nested under this root: ${paths}. Existing roots and their files are preserved; removing the parent root will never delete nested child roots.`,
+    overlapFolderTitle: "Folder is already inside another root",
+    overlapFolderBody: (paths: string) =>
+      `The folder you want to add is inside these existing roots: ${paths}. Files may be scanned twice. Add it anyway?`,
+    overlapAcceptBtn: "Add Anyway",
+    cancelling: "Cancelling...",
+    indexingInProgress: "Indexing in progress",
+    rollbackDoneToast: (roots: number, files: number) =>
+      `Cancelled. ${roots} drive root(s) and ${files.toLocaleString("en-US")} indexed file(s) were rolled back.`,
+    syncCancelledToast: "Indexing cancelled.",
+    alreadyFinishedToast:
+      "Indexing had already finished; drives were kept in the index.",
+    drivesLoading: "Detecting drives...",
+    noDrivesFound: "No drives found.",
+    driveAdded: "Added",
+    adding: "Adding...",
+    freeSpaceLabel: "Free space",
+    driveTypes: {
+      fixed: "Local Disk",
+      removable: "Removable Disk",
+      network: "Network Drive",
+      cdrom: "CD / DVD",
+      ramdisk: "RAM Disk",
+      other: "Drive",
+    },
+    ocrSettingLabel:
+      "Use OCR to extract and index text from images (PNG, JPG, BMP, TIF, WEBP), scanned PDFs, and embedded images inside DOCX/XLSX/PPTX (image-only PDFs without a text layer are always OCR'd during indexing regardless of this setting)",
     noRootsMsg:
       'No folders added yet. Click "Add Folder" to choose directories to index.',
     lastSync: "Last sync",
     pending: "Pending",
-    ocrSettingLabel:
-      "Use OCR to extract and index text from images (PNG, JPG, BMP, TIF, WEBP), scanned PDFs, and embedded images inside DOCX/XLSX/PPTX",
     ocrSectionTitle:
       "Offline OCR Engine Selection (Works Offline on Any PC)",
     ocrReady: "Ready (Offline)",
@@ -526,6 +805,45 @@ export const TRANSLATIONS = {
     maxSizeLabel: "Max File Size (MB) — default 500 MB for large text archives",
     watchSettingLabel:
       "Live filesystem watcher (auto-index newly added or modified files)",
+    skipSystemDirsLabel:
+      "Skip system folders such as Windows, Program Files and ProgramData when scanning drive roots (recommended; drive roots use Sync/scheduled scanning instead of live watching)",
+    exclusionProfileTitle: "Exclusion Profile",
+    exclusionProfileCustom: "Custom (My Own Rules)",
+    exclusionProfileCustomDesc:
+      "Only the user folder/extension lists below and the system folder toggle are applied.",
+    exclusionProfileSystemSafe: "Skip System Folders (Recommended)",
+    exclusionProfileSystemSafeDesc:
+      "Windows, Program Files and ProgramData are skipped on drive roots; dev/temp folders and executable/media extensions are excluded automatically.",
+    exclusionProfileDocumentsOnly: "Documents Only",
+    exclusionProfileDocumentsOnlyDesc:
+      "System folders and default rules apply; only PDF, Office, text, data, ebook, email and mind-map documents are indexed (code, archives and images excluded).",
+    profileChangedHint:
+      "Profile changes take effect on the next Sync. Use Maintenance → Rebuild Index to clear old records from the existing index.",
+    ruleTesterTitle: "Live Rule Tester",
+    ruleTesterPlaceholder:
+      "Example full path: C:\\Documents\\report.pdf or C:\\Windows\\System32\\a.exe",
+    ruleTesterIncluded: "Included",
+    ruleTesterExcluded: "Excluded",
+    ruleTesterHint:
+      "Instantly test whether a path would be scanned under your current profile and rules. The file does not need to exist on disk.",
+    ocrOptionsTitle: "Detailed OCR Settings",
+    ocrLanguageLabel: "OCR Language:",
+    ocrLanguageAuto: "Automatic (Turkish preferred)",
+    ocrPdfMaxPagesLabel: "Max pages per scanned PDF (1–500):",
+    ocrPdfPriorityLabel: "Process scanned PDFs first within a batch (priority OCR queue)",
+    skipScannedPdfOcrLabel:
+      "Skip OCR for scanned PDFs (only PDFs with a text layer are indexed)",
+    updateSectionTitle: "Updates",
+    updateCurrentVersion: (v: string) => `Current version: v${v}`,
+    updateCheckBtn: "Check for Updates",
+    updateChecking: "Checking...",
+    updateUpToDate: "You are using the latest version.",
+    updateAvailableTitle: (v: string) => `New version available: v${v}`,
+    updateDateLabel: "Release date",
+    updateInstallBtn: "Download & Install (Restart)",
+    updateInstalling: "Downloading and installing...",
+    updateAvailableToast: (v: string) =>
+      `New MimoScan version available: v${v}. Open Settings → Updates to install it.`,
     autoSyncLabel:
       "Auto-scan all folders on startup (when off, only pending OCR files are completed if OCR is enabled)",
     excludedDirsLabel: "Excluded Folders (comma-separated)",

@@ -1,21 +1,27 @@
 import React, { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Globe,
   Monitor,
+  RefreshCw,
+  ScanText,
   Settings,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { useModalA11y } from "../hooks/useModalA11y";
 import type { TDict } from "../i18n";
-import type { AppSettings, OcrEngineInfo } from "../types";
+import type { AppSettings, OcrEngineInfo, RuleTestResult } from "../types";
+import { checkForUpdate, installUpdate, type AvailableUpdate } from "../utils/updater";
 
 interface SettingsModalProps {
   open: boolean;
@@ -55,6 +61,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [fwMsg, setFwMsg] = useState<string | null>(null);
+  const [ruleTestPath, setRuleTestPath] = useState("");
+  const [ruleTestResult, setRuleTestResult] = useState<RuleTestResult | null>(
+    null
+  );
+  const [ruleTestRunning, setRuleTestRunning] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckedOnce, setUpdateCheckedOnce] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<{
+    downloaded: number;
+    total?: number;
+  }>({ downloaded: 0 });
   const wasOpenRef = useRef(false);
 
   React.useEffect(() => {
@@ -64,11 +84,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setExcludedExtsText(settings.excludedExts.join(", "));
       setSaveError(null);
       setFwMsg(null);
+      setRuleTestPath("");
+      setRuleTestResult(null);
+      setRuleTestRunning(false);
+      setUpdateInfo(null);
+      setUpdateChecking(false);
+      setUpdateCheckedOnce(false);
+      setUpdateInstalling(false);
+      setUpdateError(null);
+      setUpdateProgress({ downloaded: 0 });
     }
     wasOpenRef.current = open;
   }, [settings, open]);
-
-  if (!open) return null;
 
   const buildCleanedSettings = (override?: Partial<AppSettings>): AppSettings => {
     const dirs = excludedDirsText
@@ -86,6 +113,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       excludedExts: exts,
     };
   };
+
+  React.useEffect(() => {
+    if (!open) return;
+    const path = ruleTestPath.trim();
+    if (!path) {
+      setRuleTestResult(null);
+      setRuleTestRunning(false);
+      return;
+    }
+    setRuleTestRunning(true);
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.testExclusionRule(path, buildCleanedSettings());
+        if (!cancelled) setRuleTestResult(res);
+      } catch {
+        if (!cancelled) setRuleTestResult(null);
+      } finally {
+        if (!cancelled) setRuleTestRunning(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, ruleTestPath, draftSettings, excludedDirsText, excludedExtsText]);
+
+  const dialogRef = useModalA11y(open, onClose);
+  if (!open) return null;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,6 +181,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setUpdateChecking(true);
+    setUpdateError(null);
+    setUpdateInfo(null);
+    try {
+      const info = await checkForUpdate();
+      setUpdateInfo(info);
+      setUpdateCheckedOnce(true);
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateCheckedOnce(true);
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({ downloaded: 0 });
+    try {
+      await installUpdate(updateInfo, (downloaded, total) =>
+        setUpdateProgress({ downloaded, total })
+      );
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateInstalling(false);
+    }
+  };
+
   const copyText = async (key: string, val: string) => {
     try {
       await navigator.clipboard.writeText(val);
@@ -152,11 +240,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     draftSettings.httpApiEnabled &&
     portNum === settings.httpApiPort &&
     draftSettings.httpBindAll === settings.httpBindAll;
+  const ocrLanguages = Array.from(
+    new Set([
+      "tr-TR",
+      "en-US",
+      ...availableOcrEngines.flatMap((e) => e.languages),
+    ])
+  );
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.settingsModalTitle}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -232,6 +331,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </label>
                 );
               })}
+            </div>
+          </div>
+
+          <div className="settings-group-card">
+            <div className="settings-group-title">
+              <ScanText size={14} /> {t.ocrOptionsTitle}
+            </div>
+            <div className="form-row">
+              <label>{t.ocrLanguageLabel}</label>
+              <select
+                className="filter-select"
+                value={draftSettings.ocrLanguage || "auto"}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    ocrLanguage: e.target.value,
+                  })
+                }
+              >
+                <option value="auto">{t.ocrLanguageAuto}</option>
+                {ocrLanguages.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-row">
+              <label>{t.ocrPdfMaxPagesLabel}</label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={draftSettings.ocrPdfMaxPages ?? 50}
+                onChange={(e) =>
+                  setDraftSettings({
+                    ...draftSettings,
+                    ocrPdfMaxPages: Math.max(
+                      1,
+                      Math.min(500, Number(e.target.value) || 50)
+                    ),
+                  })
+                }
+              />
+            </div>
+            <div className="form-check">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draftSettings.ocrPdfPriority ?? false}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      ocrPdfPriority: e.target.checked,
+                    })
+                  }
+                />
+                {t.ocrPdfPriorityLabel}
+              </label>
+            </div>
+            <div className="form-check">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draftSettings.skipScannedPdfOcr ?? false}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      skipScannedPdfOcr: e.target.checked,
+                    })
+                  }
+                />
+                {t.skipScannedPdfOcrLabel}
+              </label>
             </div>
           </div>
 
@@ -525,6 +698,92 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="settings-group-card">
+            <div className="settings-group-title">
+              <RefreshCw size={14} /> {t.updateSectionTitle}
+            </div>
+            <div className="muted-text">
+              {t.updateCurrentVersion(__APP_VERSION__)}
+            </div>
+            <div className="update-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={handleCheckUpdate}
+                disabled={updateChecking || updateInstalling}
+              >
+                <RefreshCw
+                  size={13}
+                  className={updateChecking ? "spin" : ""}
+                />{" "}
+                {updateChecking ? t.updateChecking : t.updateCheckBtn}
+              </button>
+            </div>
+            {updateError && <div className="error-banner">{updateError}</div>}
+            {updateCheckedOnce &&
+              !updateInfo &&
+              !updateChecking &&
+              !updateError && (
+                <div className="update-status update-ok">
+                  {t.updateUpToDate}
+                </div>
+              )}
+            {updateInfo && (
+              <div className="update-card">
+                <strong>
+                  {t.updateAvailableTitle(updateInfo.version)}
+                </strong>
+                {updateInfo.date && (
+                  <div className="muted-text">
+                    {t.updateDateLabel}: {updateInfo.date}
+                  </div>
+                )}
+                {updateInfo.body && (
+                  <pre className="update-notes">{updateInfo.body}</pre>
+                )}
+                {updateInstalling ? (
+                  <div className="update-progress">
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill running"
+                        style={{
+                          width: updateProgress.total
+                            ? `${Math.min(
+                                100,
+                                Math.round(
+                                  (updateProgress.downloaded /
+                                    updateProgress.total) *
+                                    100
+                                )
+                              )}%`
+                            : "40%",
+                        }}
+                      />
+                    </div>
+                    <div className="muted-text">
+                      {t.updateInstalling}
+                      {updateProgress.total
+                        ? ` (${Math.round(
+                            (updateProgress.downloaded /
+                              updateProgress.total) *
+                              100
+                          )}%)`
+                        : ""}
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={handleInstallUpdate}
+                  >
+                    <Download size={13} /> {t.updateInstallBtn}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="form-row">
             <label>{t.maxSizeLabel}</label>
             <input
@@ -555,6 +814,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               {t.watchSettingLabel}
             </label>
+          </div>
+
+          <div className="settings-group-card">
+            <div className="settings-group-title">
+              <ShieldCheck size={14} /> {t.exclusionProfileTitle}
+            </div>
+            <div className="profile-grid">
+              {[
+                {
+                  id: "custom",
+                  title: t.exclusionProfileCustom,
+                  desc: t.exclusionProfileCustomDesc,
+                },
+                {
+                  id: "system_safe",
+                  title: t.exclusionProfileSystemSafe,
+                  desc: t.exclusionProfileSystemSafeDesc,
+                },
+                {
+                  id: "documents_only",
+                  title: t.exclusionProfileDocumentsOnly,
+                  desc: t.exclusionProfileDocumentsOnlyDesc,
+                },
+              ].map((p) => {
+                const selected =
+                  (draftSettings.exclusionProfile || "custom") === p.id;
+                return (
+                  <label
+                    key={p.id}
+                    className={`profile-card ${selected ? "selected" : ""}`}
+                  >
+                    <div className="profile-card-top">
+                      <input
+                        type="radio"
+                        name="exclusionProfile"
+                        value={p.id}
+                        checked={selected}
+                        onChange={() =>
+                          setDraftSettings({
+                            ...draftSettings,
+                            exclusionProfile: p.id,
+                            skipSystemDirs:
+                              p.id === "custom"
+                                ? draftSettings.skipSystemDirs
+                                : true,
+                          })
+                        }
+                      />
+                      <strong>{p.title}</strong>
+                    </div>
+                    <div className="profile-card-desc">{p.desc}</div>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="form-check">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draftSettings.skipSystemDirs ?? true}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      skipSystemDirs: e.target.checked,
+                    })
+                  }
+                />
+                {t.skipSystemDirsLabel}
+              </label>
+            </div>
+            <div className="web-remote-tip">{t.profileChangedHint}</div>
           </div>
 
           <div className="form-check">
@@ -589,6 +919,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               value={excludedExtsText}
               onChange={(e) => setExcludedExtsText(e.target.value)}
             />
+          </div>
+
+          <div className="settings-group-card">
+            <div className="settings-group-title">
+              <ShieldCheck size={14} /> {t.ruleTesterTitle}
+            </div>
+            <p className="muted-text">{t.ruleTesterHint}</p>
+            <input
+              className="rule-test-input"
+              type="text"
+              placeholder={t.ruleTesterPlaceholder}
+              value={ruleTestPath}
+              onChange={(e) => setRuleTestPath(e.target.value)}
+            />
+            {ruleTestRunning && (
+              <div className="muted-text">{t.loading}</div>
+            )}
+            {ruleTestResult && !ruleTestRunning && (
+              <div
+                className={`rule-test-result ${
+                  ruleTestResult.included ? "included" : "excluded"
+                }`}
+              >
+                {ruleTestResult.included ? (
+                  <CheckCircle2 size={16} />
+                ) : (
+                  <AlertTriangle size={16} />
+                )}
+                <div>
+                  <strong>
+                    {ruleTestResult.included
+                      ? t.ruleTesterIncluded
+                      : t.ruleTesterExcluded}
+                  </strong>
+                  <div className="rule-test-reason">
+                    {ruleTestResult.reason}
+                  </div>
+                  <div className="rule-test-rule">
+                    <code>{ruleTestResult.matchedRule}</code>
+                    {ruleTestResult.ext ? ` • .${ruleTestResult.ext}` : ""}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {saveError && <div className="error-banner">{saveError}</div>}

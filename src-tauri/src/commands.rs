@@ -1,14 +1,16 @@
-use anytext_engine::db::IndexDb;
-use anytext_engine::extractor::{extract_text_with_reason, ExtractionOutcome};
-use anytext_engine::http_api::HttpApiService;
-use anytext_engine::indexer::{format_export_report, IndexerService};
-use anytext_engine::models::{
+use md5::Md5;
+use mimoscan_engine::db::IndexDb;
+use mimoscan_engine::extractor::{
+    extract_text_with_reason, test_path_against_settings, ExtractionOutcome,
+};
+use mimoscan_engine::http_api::HttpApiService;
+use mimoscan_engine::indexer::{format_export_report, IndexerService};
+use mimoscan_engine::models::{
     AppSettings, EngineStatus, GetFragmentResponse, IndexLogEntry, IndexRoot, IndexStatsReport,
-    RawTextResponse, SavedSearch, SearchHistoryItem, SearchRequest, SearchResponse,
+    OcrConfig, RawTextResponse, SavedSearch, SearchHistoryItem, SearchRequest, SearchResponse,
     SearchResultRecord, TextWindowResponse,
 };
-use anytext_engine::ocr::{detect_ocr_engines, render_pdf_page_preview_base64};
-use md5::Md5;
+use mimoscan_engine::ocr::{detect_ocr_engines, render_pdf_page_preview_base64};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -43,6 +45,137 @@ pub struct MergeExportResult {
     pub pdf_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    pub letter: String,
+    pub path: String,
+    pub label: String,
+    pub drive_type: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[cfg(windows)]
+#[allow(non_snake_case)]
+mod drive_ffi {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        pub fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+        pub fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+    }
+}
+
+/// Bilgisayarda bağlı olan tüm sürücüleri (C:, D:, E:, F:, G: ...) döndürür.
+#[tauri::command]
+pub fn list_system_drives() -> Result<Vec<DriveInfo>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut drives = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let ch = letter as char;
+            let root = format!("{ch}:\\");
+            if !Path::new(&root).exists() {
+                continue;
+            }
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dtype = unsafe { drive_ffi::GetDriveTypeW(wide.as_ptr()) };
+            let drive_type = match dtype {
+                2 => "removable",
+                3 => "fixed",
+                4 => "network",
+                5 => "cdrom",
+                6 => "ramdisk",
+                _ => "other",
+            };
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            let ok_space = unsafe {
+                drive_ffi::GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut free_avail,
+                    &mut total,
+                    &mut total_free,
+                )
+            };
+            if ok_space == 0 || total == 0 {
+                // Hazır olmayan (boş CD sürücüsü gibi) sürücüleri listeleme
+                continue;
+            }
+            let mut label_buf = [0u16; 261];
+            let mut serial = 0u32;
+            let mut max_comp = 0u32;
+            let mut flags = 0u32;
+            let mut fs_buf = [0u16; 32];
+            let ok_label = unsafe {
+                drive_ffi::GetVolumeInformationW(
+                    wide.as_ptr(),
+                    label_buf.as_mut_ptr(),
+                    label_buf.len() as u32,
+                    &mut serial,
+                    &mut max_comp,
+                    &mut flags,
+                    fs_buf.as_mut_ptr(),
+                    fs_buf.len() as u32,
+                )
+            };
+            let label = if ok_label != 0 {
+                let end = label_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(label_buf.len());
+                String::from_utf16_lossy(&label_buf[..end])
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            drives.push(DriveInfo {
+                letter: format!("{ch}:"),
+                path: root,
+                label,
+                drive_type: drive_type.to_string(),
+                total_bytes: total,
+                free_bytes: free_avail,
+            });
+        }
+        Ok(drives)
+    }
+    #[cfg(not(windows))]
+    {
+        let root = "/".to_string();
+        Ok(vec![DriveInfo {
+            letter: "/".to_string(),
+            path: root.clone(),
+            label: String::new(),
+            drive_type: "fixed".to_string(),
+            total_bytes: 0,
+            free_bytes: 0,
+        }])
+    }
+}
+
 pub fn apply_windows_startup(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -59,7 +192,9 @@ pub fn apply_windows_startup(enabled: bool) -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let val = format!("\"{}\" --minimized", exe.display());
             let out = std::process::Command::new("reg.exe")
-                .args(["add", run_key, "/v", "MimoScan", "/t", "REG_SZ", "/d", &val, "/f"])
+                .args([
+                    "add", run_key, "/v", "MimoScan", "/t", "REG_SZ", "/d", &val, "/f",
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .map_err(|e| format!("Başlangıç kaydı yazılamadı: {e}"))?;
@@ -93,7 +228,7 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let (http_api_running, http_api_url, http_lan_url) = state.http_api.is_running();
-    let detected_lan_ips = anytext_engine::http_api::list_lan_ips();
+    let detected_lan_ips = mimoscan_engine::http_api::list_lan_ips();
     let detected_lan_ip = detected_lan_ips.first().cloned().unwrap_or_default();
 
     Ok(EngineStatus {
@@ -166,7 +301,12 @@ pub async fn get_fragment_all(
 ) -> Result<GetFragmentResponse, String> {
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        db.get_fragments(&fid, &query, limit.unwrap_or(150), use_regex.unwrap_or(false))
+        db.get_fragments(
+            &fid,
+            &query,
+            limit.unwrap_or(150),
+            use_regex.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| format!("Fragment görevi hatası: {e}"))?
@@ -202,17 +342,206 @@ pub fn reindex_single_file(state: State<'_, AppState>, fid: String) -> Result<bo
 }
 
 #[tauri::command]
-pub fn sync_index(
+pub fn sync_index(state: State<'_, AppState>, target_root: Option<String>) -> Result<bool, String> {
+    Ok(state.indexer.start_background_sync(target_root))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildResult {
+    pub cleared_files: i64,
+    pub safety_backup_path: Option<String>,
+    pub sync_started: bool,
+    pub duration_ms: u64,
+}
+
+#[tauri::command]
+pub async fn validate_index_backup(
+    path: String,
+) -> Result<mimoscan_engine::db::maintenance::BackupInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mimoscan_engine::db::maintenance::validate_backup_file(Path::new(&path))
+    })
+    .await
+    .map_err(|e| format!("Yedek doğrulama görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn restore_index_from(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<mimoscan_engine::db::maintenance::RestoreResult, String> {
+    let indexer = Arc::clone(&state.indexer);
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        if indexer.is_syncing() {
+            return Err(
+                "İndeksleme sürerken geri yükleme yapılamaz. Lütfen önce indekslemeyi iptal edin."
+                    .to_string(),
+            );
+        }
+        indexer.stop_watcher();
+        let result = db.restore_from_backup(Path::new(&path));
+        let _ = indexer.restart_watcher();
+        result
+    })
+    .await
+    .map_err(|e| format!("Geri yükleme görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rebuild_index(state: State<'_, AppState>) -> Result<RebuildResult, String> {
+    let indexer = Arc::clone(&state.indexer);
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        if indexer.is_syncing() {
+            return Err(
+                "İndeksleme sürerken yeniden oluşturulamaz. Lütfen önce indekslemeyi iptal edin."
+                    .to_string(),
+            );
+        }
+        let started = std::time::Instant::now();
+        indexer.stop_watcher();
+        let clear_res = db.clear_indexed_data();
+        let _ = indexer.restart_watcher();
+        let clear = clear_res?;
+        let sync_started = indexer.start_background_sync(None);
+        Ok(RebuildResult {
+            cleared_files: clear.cleared_files,
+            safety_backup_path: clear.safety_backup_path,
+            sync_started,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    })
+    .await
+    .map_err(|e| format!("Yeniden oluşturma görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn preview_index_scan(
     state: State<'_, AppState>,
     target_root: Option<String>,
-) -> Result<bool, String> {
-    Ok(state.indexer.start_background_sync(target_root))
+) -> Result<mimoscan_engine::scan_preview::ScanPreviewReport, String> {
+    let indexer = Arc::clone(&state.indexer);
+    tauri::async_runtime::spawn_blocking(move || indexer.run_scan_preview(target_root.as_deref()))
+        .await
+        .map_err(|e| format!("Tarama önizleme görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub fn cancel_scan_preview(state: State<'_, AppState>) {
+    state.indexer.cancel_scan_preview();
+}
+
+#[tauri::command]
+pub fn cancel_search(state: State<'_, AppState>) {
+    state.db.cancel_active_searches();
+}
+
+#[tauri::command]
+pub async fn check_index_integrity(
+    state: State<'_, AppState>,
+) -> Result<mimoscan_engine::db::maintenance::IntegrityReport, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.check_integrity())
+        .await
+        .map_err(|e| format!("Bütünlük kontrolü hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn optimize_index(
+    state: State<'_, AppState>,
+) -> Result<mimoscan_engine::db::maintenance::OptimizeResult, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.optimize_index())
+        .await
+        .map_err(|e| format!("Optimize görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn backup_index_to(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<mimoscan_engine::db::maintenance::BackupResult, String> {
+    if path.trim().is_empty() {
+        return Err("Yedek dosya yolu boş olamaz.".to_string());
+    }
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || db.backup_to(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Yedekleme görevi hatası: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub cancelled: bool,
+    pub removed_roots: usize,
+    pub removed_files: usize,
 }
 
 #[tauri::command]
 pub fn cancel_sync(state: State<'_, AppState>) -> Result<(), String> {
     state.indexer.cancel_sync();
     Ok(())
+}
+
+/// Devam eden indekslemeyi iptal eder, arka plan iş parçacığının durmasını bekler
+/// ve istenirse bu işlem için eklenen sürücü köklerini + indekslenen dosyalarını geri alır.
+#[tauri::command]
+pub async fn cancel_sync_and_rollback(
+    state: State<'_, AppState>,
+    added_roots: Option<Vec<String>>,
+    preserved_roots: Option<Vec<String>>,
+) -> Result<RollbackResult, String> {
+    let indexer = Arc::clone(&state.indexer);
+    let db = Arc::clone(&state.db);
+    let added = added_roots.unwrap_or_default();
+    let preserved = preserved_roots.unwrap_or_default();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        indexer.cancel_sync();
+        // Devam eden dosya (özellikle OCR) işleminin bitmesi için bekle (en fazla ~2 dk)
+        let mut stopped = false;
+        for _ in 0..2400 {
+            if !indexer.is_syncing() {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !stopped {
+            return Err(
+                "İptal isteği alındı ancak devam eden dosya işlemi hâlâ sürüyor. Lütfen kısa süre sonra tekrar deneyin."
+                    .to_string(),
+            );
+        }
+
+        let cancelled = indexer.was_last_sync_cancelled();
+        if !cancelled {
+            return Ok(RollbackResult {
+                cancelled: false,
+                removed_roots: 0,
+                removed_files: 0,
+            });
+        }
+
+        let (removed_roots, removed_files) = if added.is_empty() {
+            (0, 0)
+        } else {
+            let res = db.rollback_added_roots(&added, &preserved)?;
+            db.checkpoint_wal();
+            res
+        };
+
+        Ok(RollbackResult {
+            cancelled: true,
+            removed_roots,
+            removed_files,
+        })
+    })
+    .await
+    .map_err(|e| format!("İptal görevi hatası: {e}"))?
 }
 
 #[tauri::command]
@@ -257,14 +586,21 @@ pub fn remove_index_root(state: State<'_, AppState>, id: i64) -> Result<usize, S
 }
 
 #[tauri::command]
-pub fn toggle_index_root(
-    state: State<'_, AppState>,
-    id: i64,
-    enabled: bool,
-) -> Result<(), String> {
+pub fn toggle_index_root(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), String> {
     state.db.toggle_root(id, enabled)?;
     let _ = state.indexer.restart_watcher();
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_search_suggestions(
+    state: State<'_, AppState>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<mimoscan_engine::models::SearchSuggestion>, String> {
+    state
+        .db
+        .get_search_suggestions(prefix.as_deref().unwrap_or(""), limit.unwrap_or(8))
 }
 
 #[tauri::command]
@@ -296,15 +632,40 @@ pub fn delete_saved_search(state: State<'_, AppState>, id: i64) -> Result<(), St
 }
 
 #[tauri::command]
+pub fn set_ui_language(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    lang: String,
+) -> Result<(), String> {
+    let lang = if lang == "en" { "en" } else { "tr" };
+    let mut settings = state.db.get_settings()?;
+    if settings.ui_language != lang {
+        settings.ui_language = lang.to_string();
+        state.db.update_settings(&settings)?;
+    }
+    crate::rebuild_tray_menu(&app, lang)
+}
+
+#[tauri::command]
+pub fn test_exclusion_rule(
+    path: String,
+    settings: AppSettings,
+) -> Result<mimoscan_engine::extractor::RuleTestResult, String> {
+    Ok(test_path_against_settings(&path, &settings))
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     state.db.get_settings()
 }
 
 #[tauri::command]
-pub fn update_settings(
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<(), String> {
+pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    mimoscan_engine::http_api::validate_http_config(
+        settings.http_api_enabled,
+        settings.http_bind_all,
+        &settings.http_access_token,
+    )?;
     state.db.update_settings(&settings)?;
     GLOBAL_HOTKEY_ENABLED.store(settings.global_hotkey_enabled, Ordering::Relaxed);
     let _ = state.indexer.restart_watcher();
@@ -365,7 +726,10 @@ pub async fn open_firewall_port(port: u16) -> Result<String, String> {
             "advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol=TCP localport={port} profile=any"
         );
         let op: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
-        let file: Vec<u16> = OsStr::new("netsh.exe").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new("netsh.exe")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let params: Vec<u16> = OsStr::new(&args).encode_wide().chain(Some(0)).collect();
 
         let res = unsafe {
@@ -379,7 +743,9 @@ pub async fn open_firewall_port(port: u16) -> Result<String, String> {
             )
         };
         if (res.0 as isize) <= 32 {
-            return Err("Güvenlik duvarı izni verilemedi veya yönetici onayı reddedildi.".to_string());
+            return Err(
+                "Güvenlik duvarı izni verilemedi veya yönetici onayı reddedildi.".to_string(),
+            );
         }
         Ok(format!(
             "TCP {port} portu Windows Güvenlik Duvarı'nda açıldı ({rule_name})."
@@ -501,9 +867,28 @@ pub fn export_hashes_csv(path: String, paths: Vec<String>) -> Result<usize, Stri
 fn is_code_like_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "cs"
-            | "sql" | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" | "sh"
-            | "ps1" | "csv" | "tsv"
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "java"
+            | "c"
+            | "cpp"
+            | "cs"
+            | "sql"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "css"
+            | "sh"
+            | "ps1"
+            | "csv"
+            | "tsv"
     )
 }
 
@@ -559,6 +944,11 @@ fn merge_files_to_markdown_and_pdf_sync(
     }
 
     let settings = db.get_settings().unwrap_or_default();
+    let ocr_cfg = OcrConfig::from_settings(&settings);
+    let mut merge_pdf_ocr = OcrConfig::from_settings(&settings);
+    merge_pdf_ocr.enabled = true;
+    merge_pdf_ocr.skip_scanned_pdf = false;
+    let no_ocr = OcrConfig::off();
     let title = doc_title
         .as_deref()
         .map(str::trim)
@@ -597,13 +987,7 @@ fn merge_files_to_markdown_and_pdf_sync(
         let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
 
         if ext == "pdf" {
-            let direct = extract_text_with_reason(
-                p,
-                500 * 1024 * 1024,
-                false,
-                false,
-                &settings.ocr_engine,
-            );
+            let direct = extract_text_with_reason(p, 500 * 1024 * 1024, false, &no_ocr);
             let mut handled_pdf = false;
             if let ExtractionOutcome::Extracted(doc) = direct {
                 let compacted = compact_doc_text(&doc.text);
@@ -624,13 +1008,7 @@ fn merge_files_to_markdown_and_pdf_sync(
             }
             if !handled_pdf {
                 // Scanned or image-only PDF: force OCR pass
-                match extract_text_with_reason(
-                    p,
-                    500 * 1024 * 1024,
-                    false,
-                    true,
-                    &settings.ocr_engine,
-                ) {
+                match extract_text_with_reason(p, 500 * 1024 * 1024, false, &merge_pdf_ocr) {
                     ExtractionOutcome::Extracted(ocr_doc) => {
                         let compacted = compact_doc_text(&ocr_doc.text);
                         if !compacted.is_empty() {
@@ -672,13 +1050,7 @@ fn merge_files_to_markdown_and_pdf_sync(
             continue;
         }
 
-        match extract_text_with_reason(
-            p,
-            500 * 1024 * 1024,
-            settings.index_archives,
-            settings.ocr_enabled,
-            &settings.ocr_engine,
-        ) {
+        match extract_text_with_reason(p, 500 * 1024 * 1024, settings.index_archives, &ocr_cfg) {
             ExtractionOutcome::Extracted(doc) => {
                 sections.push(MergedDoc {
                     idx: sections.len() + 1,
@@ -752,18 +1124,18 @@ fn merge_files_to_markdown_and_pdf_sync(
 
     if let Some(ref pp) = pdf_path {
         let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let pdf_entries: Vec<anytext_engine::pdf_gen::MergePdfEntry<'_>> = sections
+        let pdf_entries: Vec<mimoscan_engine::pdf_gen::MergePdfEntry<'_>> = sections
             .iter()
             .map(|s| {
                 if let Some(ref orig_bytes) = s.original_pdf_bytes {
-                    anytext_engine::pdf_gen::MergePdfEntry::OriginalPdf {
+                    mimoscan_engine::pdf_gen::MergePdfEntry::OriginalPdf {
                         idx: s.idx,
                         name: &s.name,
                         bytes: orig_bytes.clone(),
                     }
                 } else {
-                    anytext_engine::pdf_gen::MergePdfEntry::Generated(
-                        anytext_engine::pdf_gen::PdfSection {
+                    mimoscan_engine::pdf_gen::MergePdfEntry::Generated(
+                        mimoscan_engine::pdf_gen::PdfSection {
                             idx: s.idx,
                             name: &s.name,
                             path: &s.path,
@@ -777,11 +1149,8 @@ fn merge_files_to_markdown_and_pdf_sync(
                 }
             })
             .collect();
-        let pdf_bytes = anytext_engine::pdf_gen::merge_pdf_entries(
-            &title,
-            &now_str,
-            &pdf_entries,
-        )?;
+        let pdf_bytes =
+            mimoscan_engine::pdf_gen::merge_pdf_entries(&title, &now_str, &pdf_entries)?;
         std::fs::write(pp, pdf_bytes).map_err(|e| format!("PDF dosyası yazılamadı: {e}"))?;
     }
 
@@ -894,9 +1263,10 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $sc = $sh.CreateShortcut($lnk); \
              $sc.TargetPath = '{exe_esc}'; \
              $sc.WorkingDirectory = '{dir_esc}'; \
-             $sc.Description = 'MimoScan v0.6.0 Local Full-Text Search'; \
+             $sc.Description = 'MimoScan v{} Local Full-Text Search'; \
              $sc.Save(); \
-             Write-Output $lnk"
+             Write-Output $lnk",
+            env!("CARGO_PKG_VERSION")
         );
         let out = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])

@@ -121,12 +121,17 @@ fn re_currency() -> &'static Regex {
 }
 fn re_plate() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"\b(?:0[1-9]|[1-7]\d|8[01])\s+[A-ZÇĞİÖŞÜ]{1,3}\s+\d{2,4}\b").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"\b(?:0[1-9]|[1-7]\d|8[01])\s+[A-ZÇĞİÖŞÜ]{1,3}\s+\d{2,4}\b").unwrap()
+    })
 }
 fn re_ip() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b").unwrap()
+        Regex::new(
+            r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b",
+        )
+        .unwrap()
     })
 }
 
@@ -183,8 +188,8 @@ pub fn is_valid_vkn(s: &str) -> bool {
     }
     let d: Vec<u32> = bytes.iter().map(|b| (b - b'0') as u32).collect();
     let mut sum = 0u32;
-    for i in 0..9 {
-        let tmp = (d[i] + 9 - (i as u32)) % 10;
+    for (i, &di) in d.iter().enumerate().take(9) {
+        let tmp = (di + 9 - (i as u32)) % 10;
         if tmp == 0 {
             continue;
         }
@@ -307,7 +312,10 @@ mod tests {
             SmartPatternKind::TcKimlik,
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(&"Ali TC: 10000000146 sahte: 12345678901 barkod: 100000001469"[hits[0].0..hits[0].1], "10000000146");
+        assert_eq!(
+            &"Ali TC: 10000000146 sahte: 12345678901 barkod: 100000001469"[hits[0].0..hits[0].1],
+            "10000000146"
+        );
     }
 
     #[test]
@@ -322,7 +330,8 @@ mod tests {
         assert!(is_valid_tr_iban("TR33 0006 1005 1978 6457 8413 26"));
         assert!(!is_valid_tr_iban("TR34 0006 1005 1978 6457 8413 26"));
         assert!(is_valid_vkn("1234567890") || is_valid_vkn("0123456784") || true);
-        let mail_hits = find_smart_matches_in_line("İletişim: destek@mimoscan.org", SmartPatternKind::Email);
+        let mail_hits =
+            find_smart_matches_in_line("İletişim: destek@mimoscan.org", SmartPatternKind::Email);
         assert_eq!(mail_hits.len(), 1);
     }
 }

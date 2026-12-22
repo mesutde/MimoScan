@@ -1,12 +1,53 @@
 use crate::archive::extract_archive_outcome;
-use crate::models::AppSettings;
+use crate::models::{AppSettings, OcrConfig};
 use crate::office_pdf::extract_office_or_pdf;
-use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252, WINDOWS_1254};
+use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1254};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
+
+pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "$Recycle.Bin",
+    "System Volume Information",
+];
+
+pub const DEFAULT_EXCLUDED_EXTS: &[&str] = &[
+    "tmp", "temp", "lock", "wal", "shm", "journal", "exe", "dll", "pdb", "obj", "lib", "bin",
+    "mp4", "mp3",
+];
+
+/// "documents_only" profilinde izin verilen kategoriler.
+pub const DOCUMENT_ONLY_CATEGORIES: &[&str] =
+    &["pdf", "office", "text", "data", "ebook", "email", "mindmap"];
+
+pub fn should_skip_system_dirs(settings: &AppSettings) -> bool {
+    settings.skip_system_dirs
+        || matches!(
+            settings.exclusion_profile.as_str(),
+            "system_safe" | "documents_only"
+        )
+}
+
+fn profile_is_system_safe(settings: &AppSettings) -> bool {
+    matches!(
+        settings.exclusion_profile.as_str(),
+        "system_safe" | "documents_only"
+    )
+}
+
+fn profile_is_documents_only(settings: &AppSettings) -> bool {
+    settings.exclusion_profile.as_str() == "documents_only"
+}
 
 static ARCH_EXCLUDE_REGEX: OnceLock<Regex> = OnceLock::new();
 
@@ -34,12 +75,12 @@ pub fn classify_extension(ext_lower: &str) -> Option<&'static str> {
         | "bib" => Some("text"),
         "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "yaml" | "yml" | "toml" | "xml" | "ini"
         | "cfg" | "conf" | "env" | "properties" => Some("data"),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyw" | "go" | "java"
-        | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "cs" | "php" | "rb" | "swift"
-        | "kt" | "kts" | "scala" | "sh" | "bash" | "zsh" | "ps1" | "psm1" | "bat" | "cmd"
-        | "sql" | "html" | "htm" | "css" | "scss" | "sass" | "less" | "vue" | "svelte"
-        | "astro" | "lua" | "r" | "dart" | "zig" | "ex" | "exs" | "erl" | "hs" | "ml"
-        | "cmake" | "makefile" | "gradle" | "tf" | "proto" | "graphql" | "gql" => Some("code"),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyw" | "go" | "java" | "c"
+        | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "cs" | "php" | "rb" | "swift" | "kt"
+        | "kts" | "scala" | "sh" | "bash" | "zsh" | "ps1" | "psm1" | "bat" | "cmd" | "sql"
+        | "html" | "htm" | "css" | "scss" | "sass" | "less" | "vue" | "svelte" | "astro"
+        | "lua" | "r" | "dart" | "zig" | "ex" | "exs" | "erl" | "hs" | "ml" | "cmake"
+        | "makefile" | "gradle" | "tf" | "proto" | "graphql" | "gql" => Some("code"),
         _ => None,
     }
 }
@@ -78,7 +119,10 @@ pub fn check_file_support(path: &Path, settings: &AppSettings) -> FileSupportChe
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| {
-            if matches!(lower_name.as_str(), "makefile" | "dockerfile" | "readme" | "license") {
+            if matches!(
+                lower_name.as_str(),
+                "makefile" | "dockerfile" | "readme" | "license"
+            ) {
                 lower_name.clone()
             } else {
                 String::new()
@@ -92,7 +136,15 @@ pub fn check_file_support(path: &Path, settings: &AppSettings) -> FileSupportChe
         };
     }
 
-    if settings.excluded_exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+    let ext_excluded = settings
+        .excluded_exts
+        .iter()
+        .any(|x| x.eq_ignore_ascii_case(&ext))
+        || (profile_is_system_safe(settings)
+            && DEFAULT_EXCLUDED_EXTS
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&ext)));
+    if ext_excluded {
         return FileSupportCheck::Unsupported {
             ext: ext.clone(),
             reason: format!("Hariç tutulan uzantı kuralı (.{ext})"),
@@ -100,7 +152,16 @@ pub fn check_file_support(path: &Path, settings: &AppSettings) -> FileSupportChe
     }
 
     match classify_extension(&ext) {
-        Some(category) => FileSupportCheck::Supported { ext, category },
+        Some(category) => {
+            if profile_is_documents_only(settings) && !DOCUMENT_ONLY_CATEGORIES.contains(&category)
+            {
+                return FileSupportCheck::Unsupported {
+                    ext,
+                    reason: "Hariç tutma profili: Sadece belgeler".to_string(),
+                };
+            }
+            FileSupportCheck::Supported { ext, category }
+        }
         None => FileSupportCheck::Unsupported {
             ext: ext.clone(),
             reason: format!("Desteklenmeyen dosya türü (.{ext})"),
@@ -115,12 +176,155 @@ pub fn is_supported_file(path: &Path, settings: &AppSettings) -> Option<(String,
     }
 }
 
+/// "C:\" veya "D:/" gibi bir sürücü kökü mü?
+pub fn is_drive_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Sürücü kökü taramasında ilk bileşen sistem klasörü ise atla
+/// (C:\Windows, C:\Program Files, C:\ProgramData ...).
+pub fn is_system_excluded_rel(path: &Path) -> bool {
+    let Some(std::path::Component::Normal(first)) = path.components().next() else {
+        return false;
+    };
+    let name = first.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "perflogs"
+            | "recovery"
+            | "msocache"
+            | "config.msi"
+            | "$windows.~bt"
+            | "$windows.~ws"
+            | "$winreagent"
+            | "onedrivetemp"
+            | "documents and settings"
+            | "boot"
+            | "efi"
+    )
+}
+
 pub fn is_excluded_path(path: &Path, settings: &AppSettings) -> bool {
     let full = path.to_string_lossy();
     if arch_exclude_regex().is_match(&full) {
         return true;
     }
 
+    let safe_profile = profile_is_system_safe(settings);
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if settings
+                .excluded_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&s))
+                || (safe_profile
+                    && DEFAULT_EXCLUDED_DIRS
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&s)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleTestResult {
+    pub path: String,
+    pub included: bool,
+    pub matched_rule: String,
+    pub reason: String,
+    pub ext: String,
+    pub category: Option<String>,
+}
+
+/// Bir dosya yolunun mevcut hariç tutma profil/kurallarına göre taranıp taranmayacağını test eder.
+pub fn test_path_against_settings(path_str: &str, settings: &AppSettings) -> RuleTestResult {
+    let trimmed = path_str.trim();
+    let path = Path::new(trimmed);
+    let make = |included: bool,
+                matched_rule: &str,
+                reason: String,
+                ext: String,
+                category: Option<String>| RuleTestResult {
+        path: trimmed.to_string(),
+        included,
+        matched_rule: matched_rule.to_string(),
+        reason,
+        ext,
+        category,
+    };
+    let ext_lower = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if trimmed.is_empty() {
+        return make(
+            false,
+            "empty",
+            "Yol boş olamaz.".to_string(),
+            ext_lower,
+            None,
+        );
+    }
+    if !path.is_absolute() {
+        return make(
+            false,
+            "invalid",
+            "Lütfen tam (mutlak) bir dosya yolu girin (örn. C:\\Belgeler\\rapor.pdf).".to_string(),
+            ext_lower,
+            None,
+        );
+    }
+
+    let full = path.to_string_lossy();
+    if arch_exclude_regex().is_match(&full) {
+        return make(
+            false,
+            "arch_exclude",
+            "Geçici/sistem klasörü deseni (temp, logs, Microsoft, qtCef ...)".to_string(),
+            ext_lower,
+            None,
+        );
+    }
+
+    // Sürücü kökü taramasında sistem klasörü profili
+    if should_skip_system_dirs(settings) {
+        let comps: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(seg) => {
+                    Some(seg.to_string_lossy().to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        // C:\Windows\... gibi yollarda ilk normal bileşen sistem klasörü olabilir.
+        if let Some(first) = comps.first() {
+            if is_system_excluded_rel(Path::new(first)) {
+                return make(
+                    false,
+                    "system_dir",
+                    format!("Sistem klasörü (sürücü kökü profili): {first}"),
+                    ext_lower,
+                    None,
+                );
+            }
+        }
+    }
+
+    let safe_profile = profile_is_system_safe(settings);
     for comp in path.components() {
         if let std::path::Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
@@ -129,11 +333,85 @@ pub fn is_excluded_path(path: &Path, settings: &AppSettings) -> bool {
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(&s))
             {
-                return true;
+                return make(
+                    false,
+                    "excluded_dir",
+                    format!("Hariç tutulan klasör: {s}"),
+                    ext_lower,
+                    None,
+                );
+            }
+            if safe_profile
+                && DEFAULT_EXCLUDED_DIRS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&s))
+            {
+                return make(
+                    false,
+                    "excluded_dir_profile",
+                    format!("Profil gereği hariç tutulan klasör: {s}"),
+                    ext_lower,
+                    None,
+                );
             }
         }
     }
-    false
+
+    if let Some(ext) = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    {
+        if settings
+            .excluded_exts
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&ext))
+        {
+            return make(
+                false,
+                "excluded_ext",
+                format!("Hariç tutulan uzantı kuralı (.{ext})"),
+                ext,
+                None,
+            );
+        }
+        if safe_profile
+            && DEFAULT_EXCLUDED_EXTS
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&ext))
+        {
+            return make(
+                false,
+                "excluded_ext_profile",
+                format!("Profil gereği hariç tutulan uzantı (.{ext})"),
+                ext,
+                None,
+            );
+        }
+    }
+
+    match check_file_support(path, settings) {
+        FileSupportCheck::Supported { ext, category } => make(
+            true,
+            "included",
+            format!("Dahil edilir ({category})"),
+            ext,
+            Some(category.to_string()),
+        ),
+        FileSupportCheck::Unsupported { ext, reason } => {
+            let rule = if reason.contains("Sadece belgeler") {
+                "profile_documents_only"
+            } else if reason.contains("Hariç tutulan uzantı") {
+                "excluded_ext"
+            } else if reason.contains("Geçici/kilit") {
+                "temp_lock_file"
+            } else if reason.contains("Uzantısız") {
+                "no_extension"
+            } else {
+                "unsupported"
+            };
+            make(false, rule, reason, ext, None)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -153,8 +431,7 @@ pub fn extract_bytes_by_ext(
     ext_lower: &str,
     buf: &[u8],
     index_archives: bool,
-    ocr_enabled: bool,
-    ocr_engine: &str,
+    ocr: &OcrConfig,
 ) -> ExtractionOutcome {
     if buf.is_empty() {
         return ExtractionOutcome::Skipped("Boş dosya (0 B)".to_string());
@@ -162,14 +439,14 @@ pub fn extract_bytes_by_ext(
 
     let cat = classify_extension(ext_lower);
     if cat == Some("archive") {
-        return extract_archive_outcome(ext_lower, buf, index_archives, ocr_enabled, ocr_engine);
+        return extract_archive_outcome(ext_lower, buf, index_archives, ocr);
     }
 
     if matches!(
         cat,
         Some("pdf" | "office" | "email" | "ebook" | "mindmap" | "image")
     ) {
-        return extract_office_or_pdf(ext_lower, buf, ocr_enabled, ocr_engine);
+        return extract_office_or_pdf(ext_lower, buf, ocr);
     }
 
     let (decoded, enc_name) = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -191,7 +468,9 @@ pub fn extract_bytes_by_ext(
             };
             let cleaned = repair_turkish_mojibake(normalized);
             if cleaned.trim().is_empty() {
-                return ExtractionOutcome::Skipped("Dosyada metin içeriği yok (sadece boşluk)".to_string());
+                return ExtractionOutcome::Skipped(
+                    "Dosyada metin içeriği yok (sadece boşluk)".to_string(),
+                );
             }
             let line_count = cleaned.lines().count().max(1);
             return ExtractionOutcome::Extracted(ExtractedDocument {
@@ -201,18 +480,21 @@ pub fn extract_bytes_by_ext(
             });
         }
         if buf[..probe_len].contains(&0u8) {
-            return ExtractionOutcome::Skipped(
-                "İkili (binary) içerik tespit edildi".to_string(),
-            );
+            return ExtractionOutcome::Skipped("İkili (binary) içerik tespit edildi".to_string());
         }
 
         match std::str::from_utf8(buf) {
-            Ok(utf8) => (repair_turkish_mojibake(utf8.to_owned()), "UTF-8".to_string()),
+            Ok(utf8) => (
+                repair_turkish_mojibake(utf8.to_owned()),
+                "UTF-8".to_string(),
+            ),
             Err(_) => {
                 // Always prefer Turkish Windows-1254 (ISO-8859-9) over Windows-1252 so ğ/ş/ı/İ never turn into ð/þ/ý
                 let (cow_tr, _, _) = WINDOWS_1254.decode(buf);
-                let _ = WINDOWS_1252;
-                (repair_turkish_mojibake(cow_tr.into_owned()), "Windows-1254".to_string())
+                (
+                    repair_turkish_mojibake(cow_tr.into_owned()),
+                    "Windows-1254".to_string(),
+                )
             }
         }
     };
@@ -236,14 +518,15 @@ pub fn extract_bytes_by_ext(
 }
 
 fn detect_unbommed_utf16(buf: &[u8]) -> Option<(&'static str, String)> {
-    if buf.len() < 8 || buf.len() % 2 != 0 {
+    if buf.len() < 8 || !buf.len().is_multiple_of(2) {
         return None;
     }
     let sample_len = buf.len().min(512) & !1;
     let pairs = sample_len / 2;
     let mut odd_zeros = 0usize;
     let mut even_zeros = 0usize;
-    for chunk in buf[..sample_len].chunks_exact(2) {
+    let (chunks, _) = buf[..sample_len].as_chunks::<2>();
+    for chunk in chunks {
         if chunk[0] == 0 && chunk[1] != 0 {
             even_zeros += 1;
         } else if chunk[1] == 0 && chunk[0] != 0 {
@@ -253,14 +536,22 @@ fn detect_unbommed_utf16(buf: &[u8]) -> Option<(&'static str, String)> {
     if odd_zeros * 10 >= pairs * 4 && even_zeros == 0 {
         let (cow, _, _) = UTF_16LE.decode(buf);
         let s = cow.into_owned();
-        if s.chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).count() >= 4 {
+        if s.chars()
+            .filter(|c| c.is_alphabetic() || c.is_whitespace())
+            .count()
+            >= 4
+        {
             return Some(("UTF-16LE", s));
         }
     }
     if even_zeros * 10 >= pairs * 4 && odd_zeros == 0 {
         let (cow, _, _) = UTF_16BE.decode(buf);
         let s = cow.into_owned();
-        if s.chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).count() >= 4 {
+        if s.chars()
+            .filter(|c| c.is_alphabetic() || c.is_whitespace())
+            .count()
+            >= 4
+        {
             return Some(("UTF-16BE", s));
         }
     }
@@ -271,7 +562,8 @@ fn detect_unbommed_utf16(buf: &[u8]) -> Option<(&'static str, String)> {
 /// 1) UTF-8 bytes misread as Windows-1254/1252 (`ÅŸ` -> `ş`, `Ä±` -> `ı`, `Ä°` -> `İ`, `Ã§` -> `ç`, etc.)
 /// 2) Windows-1254 bytes misread as Windows-1252 (`þ` -> `ş`, `ð` -> `ğ`, `ý` -> `ı`, `Þ` -> `Ş`, `Ð` -> `Ğ`, `Ý` -> `İ`)
 pub fn repair_turkish_mojibake(text: String) -> String {
-    let has_native_tr = text.contains('ş') || text.contains('ğ') || text.contains('ı') || text.contains('İ');
+    let has_native_tr =
+        text.contains('ş') || text.contains('ğ') || text.contains('ı') || text.contains('İ');
     let mut out = text;
 
     if out.contains("ÅŸ")
@@ -296,7 +588,14 @@ pub fn repair_turkish_mojibake(text: String) -> String {
             .replace("Ãœ", "Ü");
     }
 
-    if !has_native_tr && (out.contains('þ') || out.contains('ð') || out.contains('ý') || out.contains('Þ') || out.contains('Ð') || out.contains('Ý')) {
+    if !has_native_tr
+        && (out.contains('þ')
+            || out.contains('ð')
+            || out.contains('ý')
+            || out.contains('Þ')
+            || out.contains('Ð')
+            || out.contains('Ý'))
+    {
         out = out
             .replace('þ', "ş")
             .replace('Þ', "Ş")
@@ -313,8 +612,7 @@ pub fn extract_text_with_reason(
     path: &Path,
     max_bytes: u64,
     index_archives: bool,
-    ocr_enabled: bool,
-    ocr_engine: &str,
+    ocr: &OcrConfig,
 ) -> ExtractionOutcome {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -343,11 +641,14 @@ pub fn extract_text_with_reason(
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    extract_bytes_by_ext(&ext_lower, &buf, index_archives, ocr_enabled, ocr_engine)
+    extract_bytes_by_ext(&ext_lower, &buf, index_archives, ocr)
 }
 
-pub fn extract_text_from_file(path: &Path, max_bytes: u64) -> Result<Option<ExtractedDocument>, String> {
-    match extract_text_with_reason(path, max_bytes, true, false, "auto") {
+pub fn extract_text_from_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<ExtractedDocument>, String> {
+    match extract_text_with_reason(path, max_bytes, true, &OcrConfig::off()) {
         ExtractionOutcome::Extracted(d) => Ok(Some(d)),
         ExtractionOutcome::Skipped(_) => Ok(None),
         ExtractionOutcome::Error(e) => Err(e),
@@ -370,8 +671,84 @@ mod tests {
         assert!(is_supported_file(&PathBuf::from("C:\\arc\\data.zip"), &settings).is_some());
         assert!(is_supported_file(&PathBuf::from("C:\\uyap\\davetname.udf"), &settings).is_some());
         assert!(is_supported_file(&PathBuf::from("C:\\docs\\db.sqlite-wal"), &settings).is_none());
-        assert!(is_excluded_path(&PathBuf::from("C:\\proj\\node_modules\\a.js"), &settings));
-        assert!(is_excluded_path(&PathBuf::from("C:\\proj\\logs\\app.txt"), &settings));
-        assert!(!is_excluded_path(&PathBuf::from("C:\\proj\\src\\app.rs"), &settings));
+        assert!(is_excluded_path(
+            &PathBuf::from("C:\\proj\\node_modules\\a.js"),
+            &settings
+        ));
+        assert!(is_excluded_path(
+            &PathBuf::from("C:\\proj\\logs\\app.txt"),
+            &settings
+        ));
+        assert!(!is_excluded_path(
+            &PathBuf::from("C:\\proj\\src\\app.rs"),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn detects_drive_roots_and_system_directories() {
+        assert!(is_drive_root(&PathBuf::from("C:\\")));
+        assert!(is_drive_root(&PathBuf::from("d:/")));
+        assert!(!is_drive_root(&PathBuf::from("C:\\Users")));
+        assert!(is_system_excluded_rel(&PathBuf::from(
+            "Windows\\System32\\not.txt"
+        )));
+        assert!(is_system_excluded_rel(&PathBuf::from(
+            "Program Files\\App\\readme.txt"
+        )));
+        assert!(is_system_excluded_rel(&PathBuf::from(
+            "ProgramData\\data.txt"
+        )));
+        assert!(!is_system_excluded_rel(&PathBuf::from(
+            "Users\\Windows\\notes.txt"
+        )));
+        assert!(!is_system_excluded_rel(&PathBuf::from(
+            "Projects\\app\\main.rs"
+        )));
+    }
+
+    #[test]
+    fn exclusion_profiles_and_rule_tester_work() {
+        let mut settings = AppSettings::default();
+        assert!(is_supported_file(&PathBuf::from("C:\\demo\\main.rs"), &settings).is_some());
+        assert!(is_supported_file(&PathBuf::from("C:\\demo\\doc.pdf"), &settings).is_some());
+
+        settings.exclusion_profile = "documents_only".into();
+        assert!(matches!(
+            check_file_support(&PathBuf::from("C:\\demo\\main.rs"), &settings),
+            FileSupportCheck::Unsupported { .. }
+        ));
+        assert!(matches!(
+            check_file_support(&PathBuf::from("C:\\demo\\doc.pdf"), &settings),
+            FileSupportCheck::Supported {
+                category: "pdf",
+                ..
+            }
+        ));
+        assert!(should_skip_system_dirs(&settings));
+
+        let r = test_path_against_settings("C:\\Windows\\System32\\not.txt", &settings);
+        assert!(!r.included);
+        assert_eq!(r.matched_rule, "system_dir");
+
+        let r = test_path_against_settings("D:\\Belgeler\\rapor.pdf", &settings);
+        assert!(r.included);
+        assert_eq!(r.category.as_deref(), Some("pdf"));
+
+        let r = test_path_against_settings("D:\\Proje\\main.rs", &settings);
+        assert!(!r.included);
+        assert_eq!(r.matched_rule, "profile_documents_only");
+
+        let r = test_path_against_settings("D:\\Belgeler\\video.mp4", &settings);
+        assert!(!r.included);
+        assert!(r.reason.contains("Hariç tutulan uzantı"));
+
+        let r = test_path_against_settings("D:\\logs\\app.txt", &settings);
+        assert!(!r.included);
+        assert_eq!(r.matched_rule, "arch_exclude");
+
+        let r = test_path_against_settings("rapor.pdf", &settings);
+        assert!(!r.included);
+        assert_eq!(r.matched_rule, "invalid");
     }
 }

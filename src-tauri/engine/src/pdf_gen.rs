@@ -113,12 +113,7 @@ fn parse_spreadsheet_tables(text: &str, ext: &str) -> Vec<TableBlock> {
                 .into_iter()
                 .map(|l| parse_delimited_row(l, delim))
                 .collect();
-            let max_cols = rows
-                .iter()
-                .map(|r| r.len())
-                .max()
-                .unwrap_or(1)
-                .clamp(1, 16);
+            let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).clamp(1, 16);
             for r in &mut rows {
                 if r.len() > max_cols {
                     let overflow = r.split_off(max_cols - 1).join(" | ");
@@ -152,7 +147,12 @@ fn parse_spreadsheet_tables(text: &str, ext: &str) -> Vec<TableBlock> {
     blocks
 }
 
-fn compute_col_widths(ttf: &ParsedTtf, rows: &[Vec<String>], font_size: f32, total_w: f32) -> Vec<f32> {
+fn compute_col_widths(
+    ttf: &ParsedTtf,
+    rows: &[Vec<String>],
+    font_size: f32,
+    total_w: f32,
+) -> Vec<f32> {
     let cols = rows.first().map(|r| r.len()).unwrap_or(1).max(1);
     let mut desired = vec![34.0f32; cols];
     for row in rows.iter().take(60) {
@@ -369,7 +369,7 @@ impl ParsedTtf {
 
     fn widths_array(&self) -> Vec<Object> {
         let mut arr = Vec::new();
-        for (&gid, _) in &self.used_gids {
+        for &gid in self.used_gids.keys() {
             let aw = self
                 .widths
                 .get(gid as usize)
@@ -684,6 +684,7 @@ impl PdfBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_rect(
         &mut self,
         x: f32,
@@ -817,7 +818,8 @@ impl PdfBuilder {
             } else {
                 7.0
             };
-            let col_widths = compute_col_widths(&self.fonts.regular, &block.rows, font_size, CONTENT_W);
+            let col_widths =
+                compute_col_widths(&self.fonts.regular, &block.rows, font_size, CONTENT_W);
 
             if let Some(ref stitle) = block.sheet_title {
                 self.ensure_space(44.0);
@@ -951,7 +953,11 @@ pub fn generate_merged_pdf(
         let meta_str = format!("{} • {} bayt • {}", s.path, s.size, s.encoding);
         let meta_lines = wrap_single_line(&b.fonts.regular, &meta_str, 8.3, CONTENT_W);
 
-        let body_font = if s.is_code { FontRole::Mono } else { FontRole::Regular };
+        let body_font = if s.is_code {
+            FontRole::Mono
+        } else {
+            FontRole::Regular
+        };
         let body_size = if s.is_code { 8.5 } else { 10.0 };
         let body_line_h = if s.is_code { 12.2 } else { 14.5 };
         let body_max_w = if s.is_code {
@@ -962,9 +968,8 @@ pub fn generate_merged_pdf(
         let body_lines =
             wrap_paragraph_lines(b.fonts.get(body_font), s.text, body_size, body_max_w);
 
-        let header_h = (heading_lines.len() as f32) * 16.0
-            + (meta_lines.len() as f32) * 11.5
-            + 12.0;
+        let header_h =
+            (heading_lines.len() as f32) * 16.0 + (meta_lines.len() as f32) * 11.5 + 12.0;
         let preview_body_lines = body_lines.len().min(3) as f32;
         let min_needed = header_h + preview_body_lines * body_line_h + 6.0;
 
@@ -973,7 +978,13 @@ pub fn generate_merged_pdf(
                 b.finish_page();
             } else {
                 b.y -= 8.0;
-                b.draw_hline(MARGIN_X, MARGIN_X + CONTENT_W, b.y, (0.820, 0.855, 0.902), 0.75);
+                b.draw_hline(
+                    MARGIN_X,
+                    MARGIN_X + CONTENT_W,
+                    b.y,
+                    (0.820, 0.855, 0.902),
+                    0.75,
+                );
                 b.y -= 12.0;
             }
         } else {
@@ -1006,7 +1017,13 @@ pub fn generate_merged_pdf(
             b.y -= 11.5;
         }
         b.y -= 2.0;
-        b.draw_hline(MARGIN_X, MARGIN_X + CONTENT_W, b.y, (0.145, 0.388, 0.922), 1.25);
+        b.draw_hline(
+            MARGIN_X,
+            MARGIN_X + CONTENT_W,
+            b.y,
+            (0.145, 0.388, 0.922),
+            1.25,
+        );
         b.y -= 8.0;
 
         // Section Body: Spreadsheet / CSV styled table OR code/prose
@@ -1088,11 +1105,7 @@ pub fn generate_merged_pdf(
     assemble_pdf_document(b.fonts, b.pages)
 }
 
-fn embed_ttf_font(
-    doc: &mut Document,
-    role: FontRole,
-    ttf: &ParsedTtf,
-) -> Result<ObjectId, String> {
+fn embed_ttf_font(doc: &mut Document, role: FontRole, ttf: &ParsedTtf) -> Result<ObjectId, String> {
     let mut font_stream = Stream::new(
         dictionary! { "Length1" => ttf.bytes.len() as i64 },
         ttf.bytes.clone(),
@@ -1356,7 +1369,9 @@ pub fn merge_lopdf_documents(docs: Vec<Document>) -> Result<Vec<u8>, String> {
         "Kids" => page_kids.clone(),
         "Count" => page_kids.len() as i64,
     };
-    merged.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    merged
+        .objects
+        .insert(pages_id, Object::Dictionary(pages_dict));
     let catalog_id = merged.add_object(dictionary! {
         "Type" => "Catalog",
         "Pages" => pages_id,
@@ -1490,9 +1505,8 @@ fn render_sections_into_builder(b: &mut PdfBuilder, sections: &[PdfSection<'_>])
         let body_lines =
             wrap_paragraph_lines(b.fonts.get(body_font), s.text, body_size, body_max_w);
 
-        let header_h = (heading_lines.len() as f32) * 16.0
-            + (meta_lines.len() as f32) * 11.5
-            + 12.0;
+        let header_h =
+            (heading_lines.len() as f32) * 16.0 + (meta_lines.len() as f32) * 11.5 + 12.0;
         let preview_body_lines = if is_spreadsheet_ext(s.ext) {
             2.5
         } else {
@@ -1652,17 +1666,18 @@ pub fn merge_pdf_entries(
     docs.push(Document::load_mem(&cover_bytes).map_err(|e| format!("Kapak PDF hatası: {e}"))?);
 
     let mut pending_gen: Vec<PdfSection<'_>> = Vec::new();
-    let flush_gen = |gen_buf: &mut Vec<PdfSection<'_>>, docs: &mut Vec<Document>| -> Result<(), String> {
-        if gen_buf.is_empty() {
-            return Ok(());
-        }
-        let chunk_bytes = generate_sections_chunk_pdf(gen_buf)?;
-        let chunk_doc =
-            Document::load_mem(&chunk_bytes).map_err(|e| format!("Bölüm PDF hatası: {e}"))?;
-        docs.push(chunk_doc);
-        gen_buf.clear();
-        Ok(())
-    };
+    let flush_gen =
+        |gen_buf: &mut Vec<PdfSection<'_>>, docs: &mut Vec<Document>| -> Result<(), String> {
+            if gen_buf.is_empty() {
+                return Ok(());
+            }
+            let chunk_bytes = generate_sections_chunk_pdf(gen_buf)?;
+            let chunk_doc =
+                Document::load_mem(&chunk_bytes).map_err(|e| format!("Bölüm PDF hatası: {e}"))?;
+            docs.push(chunk_doc);
+            gen_buf.clear();
+            Ok(())
+        };
 
     for e in entries {
         match e {
@@ -1697,10 +1712,13 @@ mod tests {
 
     #[test]
     fn generates_valid_multipage_turkish_pdf_natively() {
-        let long_para = "Kamuran Hanım belge arşivi için Türkçe karakter testi: ğĞşŞıİçÇöÖüÜ. ".repeat(45);
+        let long_para =
+            "Kamuran Hanım belge arşivi için Türkçe karakter testi: ğĞşŞıİçÇöÖüÜ. ".repeat(45);
         let mut xlsx_rows = String::from("[Sayfa 1]\nSıra\tAd Soyad\tŞehir\tAçıklama\n");
         for i in 1..=35 {
-            xlsx_rows.push_str(&format!("{i}\tMesut Demirci\tİstanbul\tÖrnek satır açıklaması #{i}\n"));
+            xlsx_rows.push_str(&format!(
+                "{i}\tMesut Demirci\tİstanbul\tÖrnek satır açıklaması #{i}\n"
+            ));
         }
         let sections = vec![
             PdfSection {
@@ -1743,9 +1761,15 @@ mod tests {
 
         let extracted =
             pdf_extract::extract_text_from_mem(&pdf_bytes).expect("pdf-extract should parse text");
-        assert!(extracted.contains("Kamuran"), "missing Kamuran: {extracted}");
+        assert!(
+            extracted.contains("Kamuran"),
+            "missing Kamuran: {extracted}"
+        );
         assert!(extracted.contains("Mesut"), "missing Mesut: {extracted}");
-        assert!(extracted.contains("Sayfa 1"), "missing sheet header: {extracted}");
+        assert!(
+            extracted.contains("Sayfa 1"),
+            "missing sheet header: {extracted}"
+        );
 
         // Verify original PDF preservation merge
         let orig_pdf = generate_merged_pdf(

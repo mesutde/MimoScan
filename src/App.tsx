@@ -34,23 +34,29 @@ import {
   Search,
   Settings,
   Sparkles,
+  Square,
   Star,
   Sun,
   Table as TableIcon,
   X,
 } from "lucide-react";
 import { api } from "./api";
-import {
-  CombineExportModal,
+import { CombineExportModal,
   type MergeListItem,
 } from "./components/CombineExportModal";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { FoldersModal } from "./components/FoldersModal";
+import { IndexMaintenanceModal } from "./components/IndexMaintenanceModal";
 import { HighlightBySpans } from "./components/HighlightText";
 import { formatBytes, formatDate, PreviewPane } from "./components/PreviewPane";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatsModal } from "./components/StatsModal";
 import { SyncLogModal } from "./components/SyncLogModal";
 import { detectDefaultLang, type Lang, TRANSLATIONS } from "./i18n";
+import { filterSearchRecords } from "./utils/searchFilter";
+import { findOverlappingRoots } from "./utils/paths";
+import { localizeBackendMessage } from "./utils/backendMessages";
+import { checkForUpdate } from "./utils/updater";
 import type {
   AppSettings,
   EngineStatus,
@@ -62,8 +68,10 @@ import type {
   SavedSearch,
   SearchHistoryItem,
   SearchMode,
+  SearchProgressEvent,
   SearchResponse,
   SearchResultRecord,
+  SearchSuggestion,
 } from "./types";
 
 const EXAMPLE_QUERIES = [
@@ -85,6 +93,18 @@ const DEFAULT_PROGRESS: IndexProgressEvent = {
   totalEstimated: 0,
   running: false,
   message: "Hazır",
+};
+
+type SearchOverrides = {
+  useRegex?: boolean;
+  nameOnly?: boolean;
+  searchMode?: SearchMode;
+  fileCategory?: string;
+  extension?: string;
+  sizePreset?: string;
+  datePreset?: string;
+  filterDir?: string;
+  sortBy?: string;
 };
 
 export function App() {
@@ -115,6 +135,20 @@ export function App() {
   const [searchResp, setSearchResp] = useState<SearchResponse | null>(null);
   const [records, setRecords] = useState<SearchResultRecord[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchProgress, setSearchProgress] =
+    useState<SearchProgressEvent | null>(null);
+  const [searchCancelling, setSearchCancelling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [resultFilter, setResultFilter] = useState("");
+  const [suggestions, setSuggestions] = useState<SearchSuggestion[]>([]);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [suggestionIndex, setSuggestionIndex] = useState(-1);
+  const [appConfirm, setAppConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
 
   const [selectedRecord, setSelectedRecord] =
     useState<SearchResultRecord | null>(null);
@@ -132,6 +166,7 @@ export function App() {
   const [reindexingFile, setReindexingFile] = useState(false);
 
   const [foldersModalOpen, setFoldersModalOpen] = useState(false);
+  const [maintenanceModalOpen, setMaintenanceModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [logModalOpen, setLogModalOpen] = useState(false);
@@ -145,7 +180,10 @@ export function App() {
 
   const [showDedication, setShowDedication] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("anytext-dedication-dismissed") !== "1";
+      return (
+        (localStorage.getItem("mimoscan-dedication-dismissed") ??
+          localStorage.getItem("anytext-dedication-dismissed")) !== "1"
+      );
     } catch {
       return true;
     }
@@ -153,16 +191,21 @@ export function App() {
 
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
-      return localStorage.getItem("anytext-theme") === "dark"
-        ? "dark"
-        : "light";
+      const savedTheme =
+        localStorage.getItem("mimoscan-theme") ??
+        localStorage.getItem("anytext-theme");
+      return savedTheme === "dark" ? "dark" : "light";
     } catch {
       return "light";
     }
   });
 
   const requestCounterRef = useRef(0);
+  const rollbackAddedRootsRef = useRef<string[]>([]);
+  const rollbackPreservedRootsRef = useRef<string[]>([]);
+  const cancelInFlightRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const resultFilterRef = useRef<HTMLInputElement | null>(null);
   const draggingRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
@@ -175,7 +218,7 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     try {
-      localStorage.setItem("anytext-theme", theme);
+      localStorage.setItem("mimoscan-theme", theme);
     } catch {
       // ignore
     }
@@ -184,10 +227,11 @@ export function App() {
   useEffect(() => {
     document.title = t.appTitle;
     try {
-      localStorage.setItem("anytext-lang", lang);
+      localStorage.setItem("mimoscan-lang", lang);
     } catch {
       // ignore
     }
+    api.setUiLanguage(lang).catch(() => {});
   }, [lang, t.appTitle]);
 
   const refreshMetadata = useCallback(async () => {
@@ -214,42 +258,127 @@ export function App() {
 
   useEffect(() => {
     refreshMetadata();
+    let lastProgressUi = 0;
+    let pendingProgress: IndexProgressEvent | null = null;
+    let progressTimer: number | null = null;
+
+    const flushProgress = () => {
+      progressTimer = null;
+      if (pendingProgress) {
+        const ev = pendingProgress;
+        pendingProgress = null;
+        lastProgressUi = Date.now();
+        setProgress(ev);
+      }
+    };
+
     const unlistenProg = listen<IndexProgressEvent>(
       "index-progress",
       (event) => {
-        setProgress(event.payload);
-        if (!event.payload.running && event.payload.phase === "Idle") {
-          refreshMetadata();
+        const ev = event.payload;
+        if (!ev.running) {
+          if (progressTimer !== null) {
+            window.clearTimeout(progressTimer);
+            progressTimer = null;
+          }
+          pendingProgress = null;
+          lastProgressUi = Date.now();
+          setProgress(ev);
+          if (!cancelInFlightRef.current) {
+            rollbackAddedRootsRef.current = [];
+            rollbackPreservedRootsRef.current = [];
+          }
+          if (ev.phase === "Idle") refreshMetadata();
+          return;
+        }
+        // Yüksek hızlı ilerleme olaylarını arayüzü kilitlememesi için sınırla
+        const now = Date.now();
+        if (now - lastProgressUi >= 180) {
+          lastProgressUi = now;
+          setProgress(ev);
+        } else {
+          pendingProgress = ev;
+          if (progressTimer === null) {
+            progressTimer = window.setTimeout(
+              flushProgress,
+              180 - (now - lastProgressUi)
+            );
+          }
         }
       }
     );
-    const unlistenLog = listen<IndexLogEntry>("index-log", (event) => {
+
+    let logBuffer: IndexLogEntry[] = [];
+    let logTimer: number | null = null;
+    const flushLogs = () => {
+      logTimer = null;
+      if (logBuffer.length === 0) return;
+      const batch = logBuffer;
+      logBuffer = [];
       setLogs((prev) => {
-        const next = [...prev, event.payload];
+        const next = [...prev, ...batch];
         return next.length > 600 ? next.slice(next.length - 600) : next;
       });
+    };
+    const unlistenLog = listen<IndexLogEntry>("index-log", (event) => {
+      logBuffer.push(event.payload);
+      if (logTimer === null) {
+        logTimer = window.setTimeout(flushLogs, 250);
+      }
     });
     const unlistenFocus = listen("focus-search", () => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
     });
+    const unlistenSearchProg = listen<SearchProgressEvent>(
+      "search-progress",
+      (event) => {
+        setSearchProgress(event.payload);
+      }
+    );
 
     return () => {
+      if (progressTimer !== null) window.clearTimeout(progressTimer);
+      if (logTimer !== null) window.clearTimeout(logTimer);
       unlistenProg.then((u) => u()).catch(() => {});
       unlistenLog.then((u) => u()).catch(() => {});
       unlistenFocus.then((u) => u()).catch(() => {});
+      unlistenSearchProg.then((u) => u()).catch(() => {});
     };
   }, [refreshMetadata]);
 
   useEffect(() => {
+    if (!import.meta.env.PROD) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const info = await checkForUpdate();
+        if (info) showToast(t.updateAvailableToast(info.version));
+      } catch {
+        // Çevrimdışı veya güncelleme sunucusu yok: sessizce yut
+      }
+    }, 10000);
+    return () => window.clearTimeout(timer);
+  }, [showToast, t]);
+
+  useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "f")) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        e.preventDefault();
+        resultFilterRef.current?.focus();
+        resultFilterRef.current?.select();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "f")) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       } else if (e.key === "F5") {
         e.preventDefault();
         if (!progress.running && roots.length > 0) {
+          rollbackAddedRootsRef.current = [];
+          rollbackPreservedRootsRef.current = [];
           api.syncIndex(null);
         }
       }
@@ -261,7 +390,12 @@ export function App() {
   const executeSearch = useCallback(
     async (
       qText: string,
-      opts?: { offset?: number; append?: boolean; recordHistory?: boolean }
+      opts?: {
+        offset?: number;
+        append?: boolean;
+        recordHistory?: boolean;
+        overrides?: SearchOverrides;
+      }
     ) => {
       const trimmed = qText.trim();
       if (!trimmed) {
@@ -274,26 +408,34 @@ export function App() {
       }
 
       const reqId = ++requestCounterRef.current;
+      const ov = opts?.overrides;
       setSearching(true);
+      setSearchProgress(null);
+      setSearchCancelling(false);
       try {
         const res = await api.search({
           query: trimmed,
           limit: 100,
           offset: opts?.offset ?? 0,
-          fileCategory: category,
-          extension: extension.trim() || undefined,
-          sizePreset,
-          datePreset,
-          filterDir,
-          sortBy,
+          fileCategory: ov?.fileCategory ?? category,
+          extension: (ov?.extension ?? extension).trim() || undefined,
+          sizePreset: ov?.sizePreset ?? sizePreset,
+          datePreset: ov?.datePreset ?? datePreset,
+          filterDir: ov?.filterDir ?? filterDir,
+          sortBy: ov?.sortBy ?? sortBy,
           requestId: reqId,
           recordHistory: opts?.recordHistory ?? false,
-          useRegex,
-          nameOnly,
-          searchMode,
+          useRegex: ov?.useRegex ?? useRegex,
+          nameOnly: ov?.nameOnly ?? nameOnly,
+          searchMode: ov?.searchMode ?? searchMode,
         });
 
         if (reqId !== requestCounterRef.current) return;
+
+        if (res.cancelled) {
+          showToast(t.searchCancelledToast);
+          return;
+        }
 
         startTransition(() => {
           setSearchResp(res);
@@ -319,6 +461,8 @@ export function App() {
       } finally {
         if (reqId === requestCounterRef.current) {
           setSearching(false);
+          setSearchProgress(null);
+          setSearchCancelling(false);
         }
       }
     },
@@ -332,36 +476,87 @@ export function App() {
       useRegex,
       nameOnly,
       searchMode,
+      showToast,
+      t,
     ]
   );
 
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setCommittedQuery("");
-      return;
+  const handleCancelSearch = async () => {
+    if (searchCancelling) return;
+    setSearchCancelling(true);
+    try {
+      await api.cancelSearch();
+    } catch (err) {
+      console.error(err);
+      setSearchCancelling(false);
     }
-    if (trimmed.length === 1 && !trimmed.startsWith("@")) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setCommittedQuery(trimmed);
-    }, 280);
-    return () => clearTimeout(timer);
-  }, [query]);
+  };
 
-  useEffect(() => {
-    executeSearch(committedQuery, {
-      offset: 0,
-      append: false,
-      recordHistory: false,
-    });
-  }, [committedQuery, executeSearch]);
+  const submitSearch = (
+    rawQuery?: string,
+    overrides?: SearchOverrides,
+    recordHistory = true
+  ) => {
+    const text = (rawQuery ?? query).trim();
+    if (!text) return;
+    setSuggestionsOpen(false);
+    setSuggestionIndex(-1);
+    setShowHistory(false);
+    setShowPresets(false);
+    setShowSyntaxHelp(false);
+    setCommittedQuery(text);
+    executeSearch(
+      text,
+      { offset: 0, append: false, recordHistory, overrides }
+    );
+  };
 
   const applyQueryImmediate = (val: string) => {
     setQuery(val);
-    setCommittedQuery(val.trim());
+    const trimmed = val.trim();
+    if (!trimmed) {
+      setCommittedQuery("");
+      setSearchResp(null);
+      setRecords([]);
+      setSelectedRecord(null);
+      setRawText(null);
+      setFragments([]);
+      setResultFilter("");
+      return;
+    }
+    setCommittedQuery(trimmed);
   };
+
+  const chooseSuggestion = (text: string) => {
+    setSuggestionsOpen(false);
+    setSuggestionIndex(-1);
+    setShowPresets(false);
+    setShowHistory(false);
+    setShowSyntaxHelp(false);
+    applyQueryImmediate(text);
+    submitSearch(text);
+    searchInputRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!suggestionsOpen) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const items = await api.getSearchSuggestions(query.trim(), 8);
+        if (!cancelled) {
+          setSuggestions(items);
+          setSuggestionIndex(-1);
+        }
+      } catch {
+        if (!cancelled) setSuggestions([]);
+      }
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, suggestionsOpen]);
 
   const loadPreviewForRecord = useCallback(
     async (fid: string, currentQuery: string, regexFlag: boolean) => {
@@ -433,14 +628,111 @@ export function App() {
     };
   }, []);
 
+  const clearRollbackTracking = () => {
+    rollbackAddedRootsRef.current = [];
+    rollbackPreservedRootsRef.current = [];
+  };
+
   const handleAddFolder = async () => {
     const picked = await api.pickFolder();
     if (!picked) return;
     try {
-      await api.addIndexRoot(picked, true);
+      const before = await api.listIndexRoots();
+      const overlap = findOverlappingRoots(picked, before);
+      const addFolder = async () => {
+        clearRollbackTracking();
+        await api.addIndexRoot(picked, true);
+        await refreshMetadata();
+      };
+      if (overlap.parents.length > 0) {
+        setAppConfirm({
+          title: t.overlapFolderTitle,
+          message: t.overlapFolderBody(overlap.parents.join(", ")),
+          confirmLabel: t.overlapAcceptBtn,
+          onConfirm: addFolder,
+        });
+        return;
+      }
+      await addFolder();
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleAddRootPath = async (path: string) => {
+    try {
+      const before = await api.listIndexRoots();
+      const existed = before.some(
+        (r) => r.path.toLowerCase() === path.toLowerCase()
+      );
+      const root = await api.addIndexRoot(path, true);
+      if (existed) {
+        clearRollbackTracking();
+      } else {
+        rollbackAddedRootsRef.current = [root.path];
+        rollbackPreservedRootsRef.current = before.map((r) => r.path);
+      }
       await refreshMetadata();
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
+    }
+  };
+
+  const handleAddAllDrives = async () => {
+    try {
+      const before = await api.listIndexRoots();
+      const beforeLower = new Set(before.map((r) => r.path.toLowerCase()));
+      const drives = await api.listSystemDrives();
+      const newlyAdded: string[] = [];
+      for (const d of drives) {
+        const root = await api.addIndexRoot(d.path, false);
+        if (!beforeLower.has(root.path.toLowerCase())) {
+          newlyAdded.push(root.path);
+        }
+      }
+      rollbackAddedRootsRef.current = newlyAdded;
+      rollbackPreservedRootsRef.current = before.map((r) => r.path);
+      await refreshMetadata();
+      if (drives.length > 0) {
+        await api.syncIndex(null);
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleStartSyncAll = async () => {
+    clearRollbackTracking();
+    try {
+      await api.syncIndex(null);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleCancelIndexing = async () => {
+    if (cancelling) return;
+    cancelInFlightRef.current = true;
+    setCancelling(true);
+    try {
+      const res = await api.cancelSyncAndRollback(
+        rollbackAddedRootsRef.current,
+        rollbackPreservedRootsRef.current
+      );
+      if (!res.cancelled) {
+        showToast(t.alreadyFinishedToast);
+      } else if (res.removedFiles > 0 || res.removedRoots > 0) {
+        showToast(t.rollbackDoneToast(res.removedRoots, res.removedFiles));
+      } else {
+        showToast(t.syncCancelledToast);
+      }
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      cancelInFlightRef.current = false;
+      clearRollbackTracking();
+      setCancelling(false);
+      await refreshMetadata();
     }
   };
 
@@ -451,6 +743,7 @@ export function App() {
     setSettings(next);
     await refreshMetadata();
     if (next.ocrEnabled && roots.length > 0 && !progress.running) {
+      clearRollbackTracking();
       await api.syncIndex(null);
     }
   };
@@ -465,7 +758,7 @@ export function App() {
     try {
       await api.exportResults(outPath, query, records, format);
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     }
   };
 
@@ -478,7 +771,7 @@ export function App() {
         refreshMetadata(),
       ]);
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     } finally {
       setReindexingFile(false);
     }
@@ -507,7 +800,7 @@ export function App() {
       setShowSavePopover(false);
       setSaveNameInput("");
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     }
   };
 
@@ -521,6 +814,16 @@ export function App() {
     setFilterDir(s.filterDir || "all");
     setSortBy(s.sortBy || "score_desc");
     applyQueryImmediate(s.query);
+    submitSearch(s.query, {
+      useRegex: s.useRegex,
+      nameOnly: s.nameOnly,
+      fileCategory: s.fileCategory || "all",
+      extension: s.extension || "",
+      sizePreset: s.sizePreset || "all",
+      datePreset: s.datePreset || "all",
+      filterDir: s.filterDir || "all",
+      sortBy: s.sortBy || "score_desc",
+    });
   };
 
   const selectedFidSet = useMemo(
@@ -548,15 +851,20 @@ export function App() {
   };
 
   const toggleAllVisibleSelection = () => {
+    const visibleRecords = filterSearchRecords(
+      records,
+      resultFilter,
+      lang === "tr" ? "tr-TR" : "en-US"
+    );
     if (allSelected) {
-      const visibleFids = new Set(records.map((r) => r.fid));
+      const visibleFids = new Set(visibleRecords.map((r) => r.fid));
       setSelectedItems((prev) =>
         prev.filter((i) => !i.fid || !visibleFids.has(i.fid))
       );
     } else {
       setSelectedItems((prev) => {
         const existingPaths = new Set(prev.map((i) => i.path));
-        const additions: MergeListItem[] = records
+        const additions: MergeListItem[] = visibleRecords
           .filter((r) => !existingPaths.has(r.file))
           .map((r) => ({
             fid: r.fid,
@@ -582,7 +890,7 @@ export function App() {
       );
       showToast(t.bulkCopiedToast(count));
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     }
   };
 
@@ -590,21 +898,24 @@ export function App() {
     if (selectedItems.length === 0) return;
     const dest = await api.pickFolder(t.bulkMoveBtn);
     if (!dest) return;
-    if (!window.confirm(t.bulkMoveConfirm(selectedItems.length, dest))) {
-      return;
-    }
-    try {
-      const count = await api.moveFilesToDir(
-        selectedItems.map((r) => r.path),
-        dest
-      );
-      setSelectedItems([]);
-      showToast(t.bulkMovedToast(count));
-      await refreshMetadata();
-      await executeSearch(query, { offset: 0, append: false });
-    } catch (err) {
-      alert(String(err));
-    }
+    const paths = selectedItems.map((r) => r.path);
+    const count = selectedItems.length;
+    setAppConfirm({
+      title: t.bulkMoveBtn,
+      message: t.bulkMoveConfirm(count, dest),
+      confirmLabel: t.bulkMoveBtn,
+      onConfirm: async () => {
+        try {
+          const moved = await api.moveFilesToDir(paths, dest);
+          setSelectedItems([]);
+          showToast(t.bulkMovedToast(moved));
+          await refreshMetadata();
+          await executeSearch(query, { offset: 0, append: false });
+        } catch (err) {
+          showToast(String(err));
+        }
+      },
+    });
   };
 
   const handleBulkExportHashes = async () => {
@@ -618,7 +929,7 @@ export function App() {
       );
       showToast(t.bulkHashExportedToast(count));
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     }
   };
 
@@ -639,7 +950,7 @@ export function App() {
       );
       showToast(t.bulkExportedToast(count));
     } catch (err) {
-      alert(String(err));
+      showToast(String(err));
     }
   };
 
@@ -667,7 +978,7 @@ export function App() {
       const prev = records[Math.max(0, idx - 1)];
       if (prev) setSelectedRecord(prev);
     } else if (e.key === "Enter" && selectedRecord) {
-      api.openFile(selectedRecord.file).catch((err) => alert(String(err)));
+      api.openFile(selectedRecord.file).catch((err) => showToast(String(err)));
     }
   };
 
@@ -692,11 +1003,14 @@ export function App() {
   };
 
   const localeStr = lang === "tr" ? "tr-TR" : "en-US";
+  const filteredRecords = filterSearchRecords(records, resultFilter, localeStr);
+  const resultFilterActive = resultFilter.trim().length > 0;
   const hasMore =
     searchResp !== null && records.length < searchResp.totalHits;
   const allSelected =
-    records.length > 0 && records.every((r) => selectedFidSet.has(r.fid));
-  const versionStr = status?.version || "0.6.0";
+    filteredRecords.length > 0 &&
+    filteredRecords.every((r) => selectedFidSet.has(r.fid));
+  const versionStr = status?.version || __APP_VERSION__;
 
   return (
     <div className="app-shell">
@@ -734,20 +1048,51 @@ export function App() {
             <input
               ref={searchInputRef}
               type="text"
+              role="combobox"
+              aria-expanded={suggestionsOpen && suggestions.length > 0}
+              aria-controls="search-suggestions"
+              aria-autocomplete="list"
+              aria-activedescendant={
+                suggestionIndex >= 0
+                  ? `search-suggestion-${suggestionIndex}`
+                  : undefined
+              }
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onFocus={() => setSuggestionsOpen(true)}
+              onBlur={() => setSuggestionsOpen(false)}
               onKeyDown={(e) => {
+                if (suggestionsOpen && suggestions.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSuggestionIndex(
+                      (i) => (i + 1) % suggestions.length
+                    );
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSuggestionIndex(
+                      (i) => (i - 1 + suggestions.length) % suggestions.length
+                    );
+                    return;
+                  }
+                  if (
+                    e.key === "Enter" &&
+                    suggestionIndex >= 0 &&
+                    suggestionIndex < suggestions.length
+                  ) {
+                    e.preventDefault();
+                    chooseSuggestion(suggestions[suggestionIndex].text);
+                    return;
+                  }
+                }
                 if (e.key === "Enter") {
-                  setShowHistory(false);
-                  setShowPresets(false);
-                  const trimmed = query.trim();
-                  setCommittedQuery(trimmed);
-                  executeSearch(trimmed, {
-                    offset: 0,
-                    append: false,
-                    recordHistory: true,
-                  });
+                  e.preventDefault();
+                  submitSearch();
                 } else if (e.key === "Escape") {
+                  setSuggestionsOpen(false);
+                  setSuggestionIndex(-1);
                   setShowPresets(false);
                 }
               }}
@@ -759,6 +1104,7 @@ export function App() {
                 className="icon-clear"
                 onClick={() => {
                   applyQueryImmediate("");
+                  setSuggestionsOpen(false);
                   searchInputRef.current?.focus();
                 }}
                 title={t.clear}
@@ -819,7 +1165,58 @@ export function App() {
             >
               <HelpCircle size={14} />
             </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm search-submit-btn"
+              onClick={() => submitSearch()}
+              disabled={!query.trim()}
+              title={t.searchBtn}
+              aria-label={t.searchBtn}
+            >
+              <Search size={13} /> {t.searchBtn}
+            </button>
           </div>
+
+          {suggestionsOpen && suggestions.length > 0 && (
+            <div
+              className="dropdown-panel suggestions-panel"
+              id="search-suggestions"
+              role="listbox"
+              aria-label={t.suggestionsTitle}
+            >
+              {suggestions.map((s, idx) => (
+                <button
+                  key={`${s.kind}-${s.text}-${idx}`}
+                  id={`search-suggestion-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === suggestionIndex}
+                  className={`dropdown-item suggestion-item ${
+                    idx === suggestionIndex ? "active" : ""
+                  }`}
+                  onMouseEnter={() => setSuggestionIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    chooseSuggestion(s.text);
+                  }}
+                >
+                  <span className={`suggestion-kind kind-${s.kind}`}>
+                    {s.kind === "smart"
+                      ? t.suggestionKindSmart
+                      : s.kind === "history"
+                      ? t.suggestionKindHistory
+                      : s.kind === "saved"
+                      ? t.suggestionKindSaved
+                      : t.suggestionKindFile}
+                  </span>
+                  <span className="suggestion-text">{s.text}</span>
+                  {s.detail && (
+                    <span className="suggestion-detail">{s.detail}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
 
           {showPresets && (
             <div className="dropdown-panel presets-panel">
@@ -843,6 +1240,7 @@ export function App() {
                     setUseRegex(false);
                     setNameOnly(false);
                     applyQueryImmediate(p.token);
+                    submitSearch(p.token, { useRegex: false, nameOnly: false });
                     setShowPresets(false);
                     searchInputRef.current?.focus();
                   }}
@@ -912,6 +1310,7 @@ export function App() {
                     className="dropdown-item"
                     onClick={() => {
                       applyQueryImmediate(item.query);
+                      submitSearch(item.query);
                       setShowHistory(false);
                     }}
                   >
@@ -974,7 +1373,7 @@ export function App() {
           <button
             className="btn"
             disabled={progress.running || roots.length === 0}
-            onClick={() => api.syncIndex(null)}
+            onClick={handleStartSyncAll}
             title="F5"
           >
             <RefreshCw
@@ -983,6 +1382,21 @@ export function App() {
             />{" "}
             {t.sync}
           </button>
+          {progress.running && (
+            <button
+              className="btn btn-danger"
+              onClick={handleCancelIndexing}
+              disabled={cancelling}
+              title={t.cancelIndexing}
+            >
+              {cancelling ? (
+                <RefreshCw size={15} className="spin" />
+              ) : (
+                <Square size={14} />
+              )}{" "}
+              {cancelling ? t.cancelling : t.cancelIndexing}
+            </button>
+          )}
           <button
             className={`btn ${settings?.ocrEnabled ? "btn-ocr-on" : ""}`}
             onClick={handleToggleOcrQuick}
@@ -1241,6 +1655,49 @@ export function App() {
             </div>
           )}
 
+          {searchResp && !searchResp.queryError && records.length > 0 && (
+            <div className="results-filter-bar">
+              <Search size={13} className="results-filter-icon" />
+              <input
+                ref={resultFilterRef}
+                type="text"
+                className="results-filter-input"
+                value={resultFilter}
+                onChange={(e) => setResultFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setResultFilter("");
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                placeholder={t.resultsFilterPlaceholder}
+                aria-label={t.resultsFilterPlaceholder}
+              />
+              {resultFilter && (
+                <button
+                  type="button"
+                  className="icon-clear"
+                  onClick={() => {
+                    setResultFilter("");
+                    resultFilterRef.current?.focus();
+                  }}
+                  title={t.clear}
+                  aria-label={t.clear}
+                >
+                  <X size={13} />
+                </button>
+              )}
+              {resultFilterActive && (
+                <span className="results-filter-count">
+                  {t.resultFilterCount(
+                    filteredRecords.length,
+                    records.length
+                  )}
+                </span>
+              )}
+            </div>
+          )}
+
           {selectedItems.length > 0 && (
             <div className="bulk-action-bar">
               <span className="bulk-count">
@@ -1292,9 +1749,17 @@ export function App() {
                 </p>
 
                 {roots.length === 0 && (
-                  <button className="btn btn-primary" onClick={handleAddFolder}>
-                    <FolderPlus size={16} /> {t.addFirstFolder}
-                  </button>
+                  <div className="onboarding-actions">
+                    <button className="btn btn-primary" onClick={handleAddFolder}>
+                      <FolderPlus size={16} /> {t.addFirstFolder}
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={() => setFoldersModalOpen(true)}
+                    >
+                      <FolderCog size={16} /> {t.indexWholePcBtn}
+                    </button>
+                  </div>
                 )}
 
                 <div className="example-block">
@@ -1305,9 +1770,14 @@ export function App() {
                         key={ex}
                         className="example-chip"
                         onClick={() => {
-                          setUseRegex(ex.includes("[\\s-]"));
+                          const regexFlag = ex.includes("[\\s-]");
+                          setUseRegex(regexFlag);
                           setNameOnly(false);
                           applyQueryImmediate(ex);
+                          submitSearch(ex, {
+                            useRegex: regexFlag,
+                            nameOnly: false,
+                          });
                         }}
                       >
                         {ex}
@@ -1323,6 +1793,19 @@ export function App() {
             <div className="empty-state">
               <p>{t.noResults(query)}</p>
               <span className="muted-text">{t.noResultsHint}</span>
+            </div>
+          ) : resultFilterActive && filteredRecords.length === 0 ? (
+            <div className="empty-state">
+              <p>{t.resultFilterEmpty}</p>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  setResultFilter("");
+                  resultFilterRef.current?.focus();
+                }}
+              >
+                {t.clear}
+              </button>
             </div>
           ) : viewMode === "table" ? (
             <div className="results-table-wrap">
@@ -1381,7 +1864,7 @@ export function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {records.map((rec) => {
+                  {filteredRecords.map((rec) => {
                     const isSelected = selectedRecord?.fid === rec.fid;
                     const checked = selectedFidSet.has(rec.fid);
                     return (
@@ -1390,7 +1873,7 @@ export function App() {
                         className={isSelected ? "selected" : ""}
                         onClick={() => setSelectedRecord(rec)}
                         onDoubleClick={() =>
-                          api.openFile(rec.file).catch((e) => alert(String(e)))
+                          api.openFile(rec.file).catch((e) => showToast(String(e)))
                         }
                       >
                         <td
@@ -1458,7 +1941,7 @@ export function App() {
             </div>
           ) : (
             <div className="results-list">
-              {records.map((rec) => {
+              {filteredRecords.map((rec) => {
                 const isSelected = selectedRecord?.fid === rec.fid;
                 const checked = selectedFidSet.has(rec.fid);
                 return (
@@ -1467,7 +1950,7 @@ export function App() {
                     className={`result-card ${isSelected ? "selected" : ""}`}
                     onClick={() => setSelectedRecord(rec)}
                     onDoubleClick={() =>
-                      api.openFile(rec.file).catch((e) => alert(String(e)))
+                      api.openFile(rec.file).catch((e) => showToast(String(e)))
                     }
                   >
                     <div className="result-top">
@@ -1571,10 +2054,10 @@ export function App() {
             lang={lang}
             t={t}
             onOpenFile={(p) =>
-              api.openFile(p).catch((e) => alert(String(e)))
+              api.openFile(p).catch((e) => showToast(String(e)))
             }
             onRevealFile={(p) =>
-              api.revealInExplorer(p).catch((e) => alert(String(e)))
+              api.revealInExplorer(p).catch((e) => showToast(String(e)))
             }
             onReindexFile={handleReindexFile}
             reindexing={reindexingFile}
@@ -1608,7 +2091,7 @@ export function App() {
             onClick={() => {
               setShowDedication(false);
               try {
-                localStorage.setItem("anytext-dedication-dismissed", "1");
+                localStorage.setItem("mimoscan-dedication-dismissed", "1");
               } catch {
                 // ignore
               }
@@ -1632,7 +2115,7 @@ export function App() {
           <span className="phase-badge">{progress.phase}</span>
           <Activity size={13} />
           <span className="status-msg" title={progress.currentFile}>
-            {progress.message}
+            {localizeBackendMessage(progress.message, lang)}
           </span>
           <span className="log-hint">
             ({t.logsLabel}: {logs.length})
@@ -1671,6 +2154,86 @@ export function App() {
         </div>
       </footer>
 
+      {searching && query.trim() && (
+        <div
+          className="search-progress-overlay"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="search-progress-card">
+            <div className="search-progress-title">
+              <Search size={17} /> {t.searching}
+            </div>
+            <div
+              className="search-progress-bar"
+              role="progressbar"
+              aria-label={t.searching}
+              aria-valuemin={0}
+              aria-valuemax={searchProgress?.total || undefined}
+              aria-valuenow={
+                searchProgress && searchProgress.total > 0
+                  ? searchProgress.scanned
+                  : undefined
+              }
+            >
+              {searchProgress && searchProgress.total > 0 ? (
+                <div
+                  className="search-progress-bar-fill determinate"
+                  style={{
+                    width: `${Math.max(
+                      4,
+                      Math.min(
+                        100,
+                        Math.round(
+                          (searchProgress.scanned / searchProgress.total) * 100
+                        )
+                      )
+                    )}%`,
+                  }}
+                />
+              ) : (
+                <div className="search-progress-bar-fill" />
+              )}
+            </div>
+            <div className="search-progress-hint">
+              {searchProgress && searchProgress.total > 0
+                ? t.searchingProgressDetail(
+                    searchProgress.scanned,
+                    searchProgress.total,
+                    searchProgress.matched
+                  )
+                : t.searchingProgressHint}
+            </div>
+            <div className="search-progress-actions">
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={handleCancelSearch}
+                disabled={searchCancelling}
+              >
+                <Square size={12} />{" "}
+                {searchCancelling ? t.cancelling : t.cancelIndexing}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={appConfirm !== null}
+        title={appConfirm?.title ?? ""}
+        message={appConfirm?.message ?? ""}
+        confirmLabel={appConfirm?.confirmLabel ?? ""}
+        cancelLabel={t.cancel}
+        icon={<HelpCircle size={20} />}
+        onCancel={() => setAppConfirm(null)}
+        onConfirm={async () => {
+          const action = appConfirm?.onConfirm;
+          setAppConfirm(null);
+          if (action) await action();
+        }}
+      />
+
       <FoldersModal
         open={foldersModalOpen}
         onClose={() => setFoldersModalOpen(false)}
@@ -1679,9 +2242,14 @@ export function App() {
         dbPath={status?.dbPath ?? ""}
         dbFileBytes={status?.dbFileBytes ?? 0}
         syncRunning={progress.running}
+        progressMessage={localizeBackendMessage(progress.message, lang)}
+        cancelling={cancelling}
+        onCancelIndexing={handleCancelIndexing}
         lang={lang}
         t={t}
         onAddFolder={handleAddFolder}
+        onAddRootPath={handleAddRootPath}
+        onAddAllDrives={handleAddAllDrives}
         onToggleRoot={async (id, enabled) => {
           await api.toggleIndexRoot(id, enabled);
           refreshMetadata();
@@ -1692,7 +2260,24 @@ export function App() {
         }}
         onSyncRoot={(path) => api.syncIndex(path)}
         onOpenDbDir={(dir) =>
-          api.openFolder(dir).catch((e) => alert(String(e)))
+          api.openFolder(dir).catch((e) => showToast(String(e)))
+        }
+        onOpenMaintenance={() => setMaintenanceModalOpen(true)}
+      />
+
+      <IndexMaintenanceModal
+        open={maintenanceModalOpen}
+        onClose={() => setMaintenanceModalOpen(false)}
+        roots={roots}
+        syncRunning={progress.running}
+        dbDir={status?.dbDir ?? ""}
+        dbPath={status?.dbPath ?? ""}
+        dbFileBytes={status?.dbFileBytes ?? 0}
+        lang={lang}
+        t={t}
+        onAfterChange={refreshMetadata}
+        onOpenDbDir={(dir) =>
+          api.openFolder(dir).catch((e) => showToast(String(e)))
         }
       />
 
@@ -1720,7 +2305,7 @@ export function App() {
       <StatsModal
         open={statsModalOpen}
         onClose={() => setStatsModalOpen(false)}
-        onSyncNow={() => api.syncIndex(null)}
+        onSyncNow={handleStartSyncAll}
         syncRunning={progress.running}
         lang={lang}
         t={t}
@@ -1737,7 +2322,8 @@ export function App() {
           await api.clearIndexLogs();
           setLogs([]);
         }}
-        onCancelSync={() => api.cancelSync()}
+        onCancelSync={handleCancelIndexing}
+        cancelling={cancelling}
       />
 
       <CombineExportModal

@@ -2,16 +2,27 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  BackupInfo,
+  BackupResult,
+  DriveInfo,
   EngineStatus,
   GetFragmentResponse,
+  IntegrityReport,
+  OptimizeResult,
   IndexLogEntry,
   IndexRoot,
   IndexStatsReport,
   MergeExportResult,
   PdfPagePreview,
   RawTextResponse,
+  RebuildResult,
+  RestoreResult,
+  RollbackResult,
+  RuleTestResult,
   SavedSearch,
+  ScanPreviewReport,
   SearchHistoryItem,
+  SearchSuggestion,
   SearchRequest,
   SearchResponse,
   SearchResultRecord,
@@ -27,6 +38,49 @@ export const api = {
 
   getResult: (request: SearchRequest) =>
     invoke<SearchResponse>("get_result", { request }),
+
+  cancelSearch: () => invoke<void>("cancel_search"),
+
+  checkIndexIntegrity: () =>
+    invoke<IntegrityReport>("check_index_integrity"),
+
+  optimizeIndex: () => invoke<OptimizeResult>("optimize_index"),
+
+  backupIndexTo: (path: string) =>
+    invoke<BackupResult>("backup_index_to", { path }),
+
+  validateIndexBackup: (path: string) =>
+    invoke<BackupInfo>("validate_index_backup", { path }),
+
+  restoreIndexFrom: (path: string) =>
+    invoke<RestoreResult>("restore_index_from", { path }),
+
+  rebuildIndex: () => invoke<RebuildResult>("rebuild_index"),
+
+  previewIndexScan: (targetRoot?: string | null) =>
+    invoke<ScanPreviewReport>("preview_index_scan", {
+      targetRoot: targetRoot ?? null,
+    }),
+
+  cancelScanPreview: () => invoke<void>("cancel_scan_preview"),
+
+  pickBackupToRestore: async () => {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "Geri yüklenecek MimoScan yedeğini seçin",
+      filters: [{ name: "MimoScan Backup", extensions: ["db"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  pickBackupPath: async (defaultName = "mimoscan-backup.db") => {
+    const path = await save({
+      defaultPath: defaultName,
+      filters: [{ name: "MimoScan Backup", extensions: ["db"] }],
+    });
+    return path ?? null;
+  },
 
   getFragment: (fid: string, query: string, limit = 5, useRegex = false) =>
     invoke<GetFragmentResponse>("get_fragment", {
@@ -67,11 +121,19 @@ export const api = {
 
   cancelSync: () => invoke<void>("cancel_sync"),
 
+  cancelSyncAndRollback: (addedRoots: string[], preservedRoots: string[]) =>
+    invoke<RollbackResult>("cancel_sync_and_rollback", {
+      addedRoots,
+      preservedRoots,
+    }),
+
   getIndexLogs: () => invoke<IndexLogEntry[]>("get_index_logs"),
 
   clearIndexLogs: () => invoke<void>("clear_index_logs"),
 
   listIndexRoots: () => invoke<IndexRoot[]>("list_index_roots"),
+
+  listSystemDrives: () => invoke<DriveInfo[]>("list_system_drives"),
 
   addIndexRoot: (path: string, syncNow = true) =>
     invoke<IndexRoot>("add_index_root", { path, syncNow }),
@@ -84,6 +146,9 @@ export const api = {
 
   getSearchHistory: (limit = 20) =>
     invoke<SearchHistoryItem[]>("get_search_history", { limit }),
+
+  getSearchSuggestions: (prefix: string, limit = 8) =>
+    invoke<SearchSuggestion[]>("get_search_suggestions", { prefix, limit }),
 
   clearSearchHistory: () => invoke<void>("clear_search_history"),
 
@@ -99,6 +164,12 @@ export const api = {
 
   updateSettings: (settings: AppSettings) =>
     invoke<void>("update_settings", { settings }),
+
+  setUiLanguage: (lang: string) =>
+    invoke<void>("set_ui_language", { lang }),
+
+  testExclusionRule: (path: string, settings: AppSettings) =>
+    invoke<RuleTestResult>("test_exclusion_rule", { path, settings }),
 
   getIndexStatsReport: (
     statusFilter?: string,

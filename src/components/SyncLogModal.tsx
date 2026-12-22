@@ -2,6 +2,8 @@ import React, { useMemo, useState } from "react";
 import { Activity, Square, Trash2, X } from "lucide-react";
 import type { Lang, TDict } from "../i18n";
 import type { IndexLogEntry, IndexProgressEvent } from "../types";
+import { localizeBackendMessage } from "../utils/backendMessages";
+import { useModalA11y } from "../hooks/useModalA11y";
 
 interface SyncLogModalProps {
   open: boolean;
@@ -12,6 +14,7 @@ interface SyncLogModalProps {
   t: TDict;
   onClearLogs: () => void;
   onCancelSync: () => void;
+  cancelling?: boolean;
 }
 
 export const SyncLogModal: React.FC<SyncLogModalProps> = ({
@@ -23,6 +26,7 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
   t,
   onClearLogs,
   onCancelSync,
+  cancelling = false,
 }) => {
   const [levelFilter, setLevelFilter] = useState("all");
 
@@ -34,6 +38,7 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
     return [...items].reverse();
   }, [logs, levelFilter]);
 
+  const dialogRef = useModalA11y(open, onClose);
   if (!open) return null;
 
   const pct =
@@ -47,7 +52,11 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.logModalTitle}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -60,8 +69,9 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
               <button
                 className="btn btn-sm btn-danger"
                 onClick={onCancelSync}
+                disabled={cancelling}
               >
-                <Square size={12} /> {t.stopBtn}
+                <Square size={12} /> {cancelling ? t.cancelling : t.stopBtn}
               </button>
             )}
             <button className="btn btn-sm" onClick={onClearLogs}>
@@ -78,7 +88,9 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
             <div className="progress-top">
               <div>
                 <span className="phase-badge">{progress.phase}</span>{" "}
-                <strong>{progress.message}</strong>
+                <strong>
+                  {localizeBackendMessage(progress.message, lang)}
+                </strong>
               </div>
               {progress.totalEstimated > 0 && (
                 <span className="progress-pct">
@@ -181,7 +193,9 @@ export const SyncLogModal: React.FC<SyncLogModalProps> = ({
                         <code>{entry.phase}</code>
                       </td>
                       <td className="audit-path-cell">
-                        <div className="audit-name">{entry.message}</div>
+                        <div className="audit-name">
+                {localizeBackendMessage(entry.message, lang)}
+              </div>
                         {entry.file && (
                           <div className="audit-path" title={entry.file}>
                             {entry.file}

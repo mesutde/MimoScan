@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { useModalA11y } from "../hooks/useModalA11y";
 import type { TDict } from "../i18n";
 
 export interface MergeListItem {
@@ -74,6 +75,7 @@ export const CombineExportModal: React.FC<CombineExportModalProps> = ({
     };
   }, [open, items, onChangeItems]);
 
+  const dialogRef = useModalA11y(open, onClose);
   if (!open) return null;
 
   const handleAddFiles = async () => {
@@ -158,7 +160,11 @@ export const CombineExportModal: React.FC<CombineExportModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.mergeModalTitle}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
