@@ -119,34 +119,79 @@ fn make_doc(raw: String, encoding: &str) -> Option<ExtractedDocument> {
     })
 }
 
-fn extract_pdf(bytes: &[u8], ocr: &OcrConfig) -> ExtractionOutcome {
+fn extract_pdf(original_bytes: &[u8], ocr_config: &OcrConfig) -> ExtractionOutcome {
+    let mut decrypted_storage: Option<Vec<u8>> = None;
+    let mut decrypted_note: Option<String> = None;
+    let mut encryption_problem: Option<String> = None;
+
+    match crate::pdf_crypto::decrypt_pdf_bytes(original_bytes) {
+        crate::pdf_crypto::PdfDecryptOutcome::Decrypted { bytes, note } => {
+            decrypted_storage = Some(bytes);
+            decrypted_note = Some(note);
+        }
+        crate::pdf_crypto::PdfDecryptOutcome::PasswordRequired => {
+            return ExtractionOutcome::Skipped(
+                "Şifreli PDF: açma parolası gerekli (parola korumalı PDF)".to_string(),
+            );
+        }
+        crate::pdf_crypto::PdfDecryptOutcome::Unsupported(reason) => {
+            encryption_problem = Some(format!("desteklenmeyen şifreleme: {reason}"));
+        }
+        crate::pdf_crypto::PdfDecryptOutcome::Failed(reason) => {
+            encryption_problem = Some(reason);
+        }
+        crate::pdf_crypto::PdfDecryptOutcome::NotEncrypted => {}
+    }
+
+    let bytes = decrypted_storage.as_deref().unwrap_or(original_bytes);
+    let pdf_encoding = decrypted_note
+        .as_deref()
+        .map(|note| format!("{note} (deşifre)"))
+        .unwrap_or_else(|| "PDF".to_string());
+
     // Run pdf-extract inside suppressed panic guard so internal font asserts don't trigger popups
     if let Some(Ok(text)) = ocr::run_catch_unwind(|| pdf_extract::extract_text_from_mem(bytes)) {
-        if let Some(doc) = make_doc(text, "PDF") {
+        if let Some(doc) = make_doc(text, &pdf_encoding) {
             return ExtractionOutcome::Extracted(doc);
         }
     }
 
     // Fallback: lopdf direct page text extraction when pdf-extract panics on non-standard fonts
     if let Some(Some(text)) = ocr::run_catch_unwind(|| extract_pdf_lopdf_fallback(bytes)) {
-        if let Some(doc) = make_doc(text, "PDF/lopdf") {
+        let fallback_encoding = if decrypted_note.is_some() {
+            format!("{pdf_encoding}/lopdf")
+        } else {
+            "PDF/lopdf".to_string()
+        };
+        if let Some(doc) = make_doc(text, &fallback_encoding) {
             return ExtractionOutcome::Extracted(doc);
         }
     }
 
+    if ocr_config.skip_scanned_pdf {
+        return ExtractionOutcome::Skipped("Taranmış PDF: OCR ayarıyla atlandı".to_string());
+    }
+
     // Metin katmanı olmayan (tamamen resim/taranmış) PDF'ler, genel OCR ayarı kapalı olsa bile
     // indeksleme sırasında her zaman OCR'dan geçirilir.
-    if let Some((ocr_txt, enc)) =
-        ocr::ocr_pdf_bytes_with_engine(bytes, &ocr.engine, &ocr.language, ocr.pdf_max_pages)
-    {
+    if let Some((ocr_txt, enc)) = ocr::ocr_pdf_bytes_with_engine(
+        bytes,
+        &ocr_config.engine,
+        &ocr_config.language,
+        ocr_config.pdf_max_pages,
+    ) {
         if let Some(doc) = make_doc(ocr_txt, enc) {
             return ExtractionOutcome::Extracted(doc);
         }
     }
 
-    ExtractionOutcome::Skipped(
-        "Taranmış PDF: metin katmanı yok ve OCR ile metin çıkarılamadı".to_string(),
-    )
+    if let Some(problem) = encryption_problem {
+        ExtractionOutcome::Skipped(format!("Şifreli PDF çözülemedi: {problem}"))
+    } else {
+        ExtractionOutcome::Skipped(
+            "Taranmış PDF: metin katmanı yok ve OCR ile metin çıkarılamadı".to_string(),
+        )
+    }
 }
 
 fn extract_pdf_lopdf_fallback(bytes: &[u8]) -> Option<String> {

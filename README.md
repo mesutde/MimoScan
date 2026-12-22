@@ -1,12 +1,12 @@
 <img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
 
 
-# MimoScan v0.7.0
+# MimoScan v0.8.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.7.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.8.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
@@ -63,7 +63,7 @@
 
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.7.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.8.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
 
@@ -113,9 +113,10 @@
 - **Windows Tray Integration**:
   - Clicking `X` minimizes to the Windows System Tray with a notification tip; press **`Ctrl + Alt + F`** anytime to bring it back, or right-click the tray icon to quit completely.
 
-### What's New in v0.7.0
+### What's New in v0.8.0
 
 - **Fully Offline Installer:** The Windows setup embeds the WebView2 Offline Installer, so installation and all core features (indexing, search, OCR, PDF, archives, preview) work without an internet connection. Only the optional update check and remote Web/MCP access require a network.
+- **Encrypted PDF Support:** AES-256 PDFs (R5/R6) that open without a user password (permission/owner-protected) are transparently decrypted and their text layer is indexed. PDFs requiring an open password are clearly skipped with a "password required" reason.
 - **Explicit Search:** Searches run only when you press **Enter** or click the **Search** button; typing no longer triggers automatic searches.
 - **Index Maintenance:** Integrity check, FTS5 optimize + VACUUM, safe backup, restore from backup (with automatic safety backup), rebuild index, and a scan preview / dry-run.
 - **Exclusion Profiles & Live Rule Tester:** Custom, Skip System Folders, and Documents Only profiles with instant path testing.

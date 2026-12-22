@@ -115,6 +115,14 @@ const RULES: Rule[] = [
     () => "Scanned PDF: skipped by OCR setting",
   ],
   [
+    /^Şifreli PDF: açma parolası gerekli \(parola korumalı PDF\)$/,
+    () => "Encrypted PDF: open password required (password-protected PDF)",
+  ],
+  [
+    /^Şifreli PDF çözülemedi: (.+)$/,
+    (_, detail) => `Encrypted PDF could not be decrypted: ${detail}`,
+  ],
+  [
     /^Hariç tutma profili: Sadece belgeler$/,
     () => "Exclusion profile: Documents only",
   ],

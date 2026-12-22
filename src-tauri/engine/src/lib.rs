@@ -6,6 +6,7 @@ pub mod indexer;
 pub mod models;
 pub mod ocr;
 pub mod office_pdf;
+pub mod pdf_crypto;
 pub mod pdf_gen;
 pub mod query;
 pub mod scan_preview;

@@ -1,6 +1,6 @@
 [package]
 name = "mimoscan-engine"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 
 [dependencies]
@@ -14,7 +14,7 @@ regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 rayon = "1"
 pdf-extract = "0.7"
-lopdf = "0.34"
+lopdf = "0.48"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
