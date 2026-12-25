@@ -1529,37 +1529,6 @@ body,
   color: var(--text-muted);
 }
 
-.dedication-card {
-  margin-top: 16px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--accent-soft);
-  border: 1px solid var(--border);
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  text-align: left;
-  font-size: 12px;
-  color: var(--text);
-}
-
-.dedication-footer {
-  padding: 9px 16px;
-  border-top: 1px solid var(--border);
-  background: var(--surface-alt);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.heart-icon {
-  color: #e11d48;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
 .status-click-btn,
 .status-db-btn {
   border: none;
@@ -1640,32 +1609,6 @@ body,
   gap: 16px;
   font-size: 12px;
   color: var(--text-muted);
-}
-
-.bottom-dedication-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px 14px;
-  background: var(--accent-soft);
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--text);
-  flex-shrink: 0;
-}
-
-.bottom-dedication-content {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.bottom-dedication-content span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* ===== New Feature UI Styles ===== */
@@ -2206,11 +2149,6 @@ body,
   line-height: 1.4;
 }
 
-.bottom-dedication-content span {
-  white-space: pre-line;
-  line-height: 1.4;
-}
-
 .btn-icon-only {
   padding: 6px 9px;
   min-width: 34px;
@@ -2386,18 +2324,6 @@ body,
   white-space: nowrap;
 }
 
-.dedication-link {
-  color: var(--accent, #60a5fa);
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-.dedication-link:hover {
-  opacity: 0.85;
-}
-
 .web-urls-box-active {
   border-color: rgba(59, 130, 246, 0.45);
   background: rgba(37, 99, 235, 0.06);
@@ -2466,28 +2392,6 @@ body,
 
 .local-search-box {
   min-width: 150px;
-}
-
-.bottom-dedication-bar {
-  align-items: flex-start;
-  max-height: 76px;
-  overflow-y: auto;
-  padding: 5px 14px;
-  font-size: 11.5px;
-}
-
-.bottom-dedication-content {
-  align-items: flex-start;
-  flex: 1;
-  min-width: 0;
-}
-
-.bottom-dedication-content span {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: unset;
-  word-break: break-word;
-  line-height: 1.35;
 }
 
 .modal-card-wide {
@@ -3598,4 +3502,259 @@ select:focus:not(:focus-visible) {
 .search-submit-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* ===== Çoklu Index Seçici ===== */
+.index-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.index-select-btn {
+  min-width: 0;
+  max-width: 190px;
+  padding: 7px 9px;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.index-select-btn.scope-all {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.index-select-btn .index-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 130px;
+}
+
+.index-delete-btn {
+  color: var(--danger);
+  padding: 6px 8px;
+  min-width: 32px;
+}
+
+.index-delete-btn:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: var(--danger);
+}
+
+.index-menu-panel {
+  left: auto;
+  right: 0;
+  top: 42px;
+  width: 300px;
+  max-height: 440px;
+  overflow-y: auto;
+  padding-bottom: 4px;
+}
+
+.index-menu-item {
+  align-items: center;
+  text-align: left;
+  gap: 9px;
+  padding: 8px 12px;
+}
+
+.index-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.index-item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.index-item-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.index-item-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.index-active-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(29, 78, 216, 0.25);
+  flex-shrink: 0;
+}
+
+.index-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.index-menu-item.selected,
+.index-menu-item.scope-selected {
+  background: var(--accent-soft);
+}
+
+.index-menu-item.selected .index-item-name {
+  color: var(--accent);
+}
+
+.index-menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+
+.index-new-btn {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.index-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 10px;
+}
+
+.index-create-form input {
+  width: 100%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.index-create-form input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.15);
+}
+
+.index-suggest-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.index-suggest-chips .pill {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.index-create-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.index-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.index-source-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(29, 78, 216, 0.25);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Üst bar sığdırma: dar pencerelerde arama kutusu ve butonlar sıkıştırılır */
+.search-box input {
+  min-width: 0;
+}
+
+@media (max-width: 1350px) {
+  .top-bar {
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .brand-sub {
+    display: none;
+  }
+
+  .top-actions {
+    gap: 5px;
+  }
+
+  .top-actions .btn {
+    padding: 6px 8px;
+  }
+
+  .search-wrap {
+    min-width: 170px;
+  }
+
+  .search-box {
+    padding: 0 7px;
+    gap: 4px;
+  }
+
+  .index-select-btn {
+    max-width: 140px;
+  }
+
+  .index-select-btn .index-select-label {
+    max-width: 84px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .brand > div:last-child {
+    display: none;
+  }
+
+  .top-actions .btn {
+    padding: 5px 7px;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .index-select-btn {
+    max-width: 112px;
+  }
+
+  .index-select-btn .index-select-label {
+    max-width: 62px;
+  }
+
+  .index-delete-btn {
+    padding: 5px 6px;
+    min-width: 30px;
+  }
 }

@@ -9,6 +9,7 @@ import type {
   GetFragmentResponse,
   IntegrityReport,
   OptimizeResult,
+  IndexInfo,
   IndexLogEntry,
   IndexRoot,
   IndexStatsReport,
@@ -130,6 +131,14 @@ export const api = {
   getIndexLogs: () => invoke<IndexLogEntry[]>("get_index_logs"),
 
   clearIndexLogs: () => invoke<void>("clear_index_logs"),
+
+  listIndexes: () => invoke<IndexInfo[]>("list_indexes"),
+
+  switchIndex: (id: string) => invoke<IndexInfo[]>("switch_index", { id }),
+
+  createIndex: (name: string) => invoke<IndexInfo[]>("create_index", { name }),
+
+  deleteIndex: (id: string) => invoke<IndexInfo[]>("delete_index", { id }),
 
   listIndexRoots: () => invoke<IndexRoot[]>("list_index_roots"),
 

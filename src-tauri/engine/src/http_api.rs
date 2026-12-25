@@ -466,6 +466,40 @@ impl HttpApiService {
 
         Ok(())
     }
+
+    /// Sunucuyu durdurur ve çalışan istek iş parçacığının bitmesini bekler.
+    /// Index değiştirme/silme sırasında eski veritabanı tutamaçlarının serbest kalması için kullanılır.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.stop_flag.lock() {
+            if let Some(old_stop) = guard.take() {
+                old_stop.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Ok(mut srv_guard) = self.active_server.lock() {
+            if let Some(old_srv) = srv_guard.take() {
+                old_srv.unblock();
+            }
+        }
+        if let Ok(p) = self.active_port.lock() {
+            if let Some(old_port) = *p {
+                let _ = std::net::TcpStream::connect(("127.0.0.1", old_port));
+            }
+        }
+        if let Ok(mut done_guard) = self.worker_exited.lock() {
+            if let Some(done_flag) = done_guard.take() {
+                for _ in 0..200 {
+                    if done_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(mut p) = self.active_port.lock() {
+            *p = None;
+        }
+    }
 }
 
 fn handle_http_request(

@@ -28,6 +28,11 @@ pub struct SearchResultRecord {
     pub line_count: usize,
     #[serde(default = "default_true_rec")]
     pub exact_match: bool,
+    /// "Tüm indexlerde ara" kapsamında kaydın geldiği index (aktif index aramalarında None).
+    #[serde(default)]
+    pub index_id: Option<String>,
+    #[serde(default)]
+    pub index_name: Option<String>,
 }
 
 fn default_true_rec() -> bool {
@@ -57,6 +62,9 @@ pub struct SearchRequest {
     #[serde(default)]
     pub name_only: bool,
     pub search_mode: Option<String>,
+    /// "all" ise arama tüm indexlerde birleştirilerek yapılır (uygulama katmanı işler).
+    #[serde(default)]
+    pub index_scope: Option<String>,
 }
 
 fn default_limit() -> usize {

@@ -1483,6 +1483,8 @@ impl IndexDb {
                     category,
                     line_count: line_count.max(0) as usize,
                     exact_match: mark_exact,
+                    index_id: None,
+                    index_name: None,
                 });
             }
             Ok((category_counts, records))
@@ -1691,6 +1693,8 @@ impl IndexDb {
                     category,
                     line_count: line_count.max(0) as usize,
                     exact_match: true,
+                    index_id: None,
+                    index_name: None,
                 });
             }
             Ok((category_counts, total_hits, records))
@@ -1917,6 +1921,8 @@ impl IndexDb {
                     category,
                     line_count: line_count.max(0) as usize,
                     exact_match: true,
+                    index_id: None,
+                    index_name: None,
                 });
             }
             Ok((category_counts, all_matched))
@@ -2127,6 +2133,8 @@ impl IndexDb {
                     category,
                     line_count: line_count.max(0) as usize,
                     exact_match: true,
+                    index_id: None,
+                    index_name: None,
                 });
             }
             Ok((category_counts, all_matched))

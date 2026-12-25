@@ -1,3 +1,5 @@
+use crate::index_registry::{IndexInfo, IndexRegistry, DEFAULT_INDEX_NAME};
+use crate::session::{open_session, Session, SHUTDOWN_TIMEOUT};
 use md5::Md5;
 use mimoscan_engine::db::IndexDb;
 use mimoscan_engine::extractor::{
@@ -13,19 +15,555 @@ use mimoscan_engine::models::{
 use mimoscan_engine::ocr::{detect_ocr_engines, render_pdf_page_preview_base64};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tauri::State;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tauri::{Manager, State};
 
 pub static GLOBAL_HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub struct AppState {
-    pub db: Arc<IndexDb>,
-    pub indexer: Arc<IndexerService>,
-    pub http_api: Arc<HttpApiService>,
+    pub data_dir: PathBuf,
+    pub registry: Mutex<IndexRegistry>,
+    pub session: RwLock<Arc<Session>>,
+    pub switch_lock: Mutex<()>,
+    /// "Tüm indexlerde ara" sırasında geçici olarak açılan pasif index veritabanları
+    /// (iptal isteği bu DB'lere de ulaşsın diye burada tutulur).
+    pub extra_search_dbs: Mutex<Vec<(String, Arc<IndexDb>)>>,
+    pub all_search_epoch: AtomicU64,
+}
+
+impl AppState {
+    pub fn current(&self) -> Arc<Session> {
+        self.session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn db(&self) -> Arc<IndexDb> {
+        self.current().db.clone()
+    }
+
+    pub fn indexer(&self) -> Arc<IndexerService> {
+        self.current().indexer.clone()
+    }
+
+    pub fn http_api(&self) -> Arc<HttpApiService> {
+        self.current().http_api.clone()
+    }
+
+    pub fn registry_lock(&self) -> std::sync::MutexGuard<'_, IndexRegistry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Çoklu index yardımcıları
+// ---------------------------------------------------------------------------
+
+/// "Tüm indexlerde ara" kapsamındaki (aktif + geçici açılmış pasif DB'ler) süren
+/// tüm aramaları iptal eder. Index değiştirme/silme öncesinde de çağrılır.
+fn cancel_all_inflight_searches(state: &AppState) {
+    state.all_search_epoch.fetch_add(1, Ordering::SeqCst);
+    let extras = state
+        .extra_search_dbs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (_, db) in extras.iter() {
+        db.cancel_active_searches();
+    }
+}
+
+/// "Tüm indexlerde ara" kayıtlarında fid biçimi: "<index_id>:<sayısal_fid>".
+/// Önek yoksa veya aktif index'e aitse normal (aktif) veritabanı kullanılır.
+fn split_fid(fid: &str) -> (Option<&str>, String) {
+    if let Some((idx, real)) = fid.rsplit_once(':') {
+        if !idx.is_empty() && !real.is_empty() && real.chars().all(|c| c.is_ascii_digit()) {
+            return (Some(idx), real.to_string());
+        }
+    }
+    (None, fid.trim().to_string())
+}
+
+fn resolve_fid_target_ex(
+    state: &AppState,
+    fid: &str,
+) -> Result<(Arc<IndexDb>, String, Option<String>), String> {
+    let (key, real) = split_fid(fid);
+    let active = state.current();
+    match key {
+        Some(idx_id) if idx_id != active.index_id => {
+            let db_path = { state.registry_lock().db_path_for(idx_id) };
+            let Some(db_path) = db_path else {
+                return Err("Bu belge, silinmiş bir index'e ait.".to_string());
+            };
+            if !db_path.exists() {
+                return Err("Bu belge, silinmiş bir index'e ait.".to_string());
+            }
+            let db = Arc::new(IndexDb::open(db_path)?);
+            Ok((db, real, Some(idx_id.to_string())))
+        }
+        _ => Ok((Arc::clone(&active.db), real, None)),
+    }
+}
+
+fn resolve_fid_target(state: &AppState, fid: &str) -> Result<(Arc<IndexDb>, String), String> {
+    let (db, real, _) = resolve_fid_target_ex(state, fid)?;
+    Ok((db, real))
+}
+
+/// Uygulama ayarlarını diğer tüm index veritabanlarına da yazar (ayarlar ortaktır).
+fn propagate_settings(state: &AppState, settings: &AppSettings, skip_id: &str) {
+    let targets: Vec<PathBuf> = {
+        let reg = state.registry_lock();
+        reg.entries()
+            .iter()
+            .filter(|e| e.id != skip_id)
+            .filter_map(|e| reg.db_path_for(&e.id))
+            .filter(|p| p.exists())
+            .collect()
+    };
+    for db_path in targets {
+        if let Ok(db) = IndexDb::open(db_path) {
+            let _ = db.update_settings(settings);
+            db.checkpoint_wal();
+        }
+    }
+}
+
+fn list_indexes_inner(state: &AppState) -> Vec<IndexInfo> {
+    let session = state.current();
+    let stats = session.db.get_stats().ok();
+    let mut reg = state.registry_lock();
+    if let Some((files, bytes, _)) = stats {
+        reg.update_stats(&session.index_id, files.max(0) as u64, bytes.max(0) as u64);
+    }
+    reg.info_list(&session.index_id)
+}
+
+/// Eski oturumu kapatıp yeni index oturumunu açar. Hata olursa eski index'i geri açar.
+fn perform_switch(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    target_id: &str,
+) -> Result<(), String> {
+    let old = state.current();
+    if old.index_id == target_id {
+        return Ok(());
+    }
+    let Some(db_path) = state.registry_lock().db_path_for(target_id) else {
+        return Err("Index bulunamadı.".to_string());
+    };
+    crate::append_log(&format!(
+        "Index değiştiriliyor: {} -> {}",
+        old.index_id, target_id
+    ));
+    cancel_all_inflight_searches(state);
+
+    // Eski oturumu düzgünce kapat: aramalar/eşitleme iptal, izleme/zamanlayıcı/HTTP durur.
+    let idle = old.shutdown(SHUTDOWN_TIMEOUT);
+    if !idle {
+        crate::append_log("Uyarı: eski index oturumu zaman aşımı içinde tamamen kapanmadı.");
+    }
+
+    let new_session = match open_session(app, target_id, db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            // Yeni index açılamadı: eski index'i yeniden açıp mevcut durumu korumaya çalış.
+            if let Some(p) = state.registry_lock().db_path_for(&old.index_id) {
+                if let Ok(restored) = open_session(app, &old.index_id, p) {
+                    *state.session.write().unwrap_or_else(|e| e.into_inner()) = restored;
+                }
+            }
+            return Err(format!("Index açılamadı: {e}"));
+        }
+    };
+
+    *state.session.write().unwrap_or_else(|e| e.into_inner()) = new_session;
+    state.registry_lock().activate(target_id)?;
+    drop(old);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_indexes(state: State<'_, AppState>) -> Result<Vec<IndexInfo>, String> {
+    Ok(list_indexes_inner(&state))
+}
+
+#[tauri::command]
+pub async fn switch_index(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Vec<IndexInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _guard = state.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.registry_lock().get(&id).is_none() {
+            return Err("Index bulunamadı.".to_string());
+        }
+        perform_switch(&app, &state, &id)?;
+        Ok(list_indexes_inner(&state))
+    })
+    .await
+    .map_err(|e| format!("Index değiştirme görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn create_index(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<Vec<IndexInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+    let state = app.state::<AppState>();
+    let _guard = state.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = { state.registry_lock().create(&name)? };
+    let Some(db_path) = state.registry_lock().db_path_for(&entry.id) else {
+        state.registry_lock().remove(&entry.id);
+        return Err("Yeni index yolu oluşturulamadı.".to_string());
+    };
+    let index_dir = state.data_dir.join("indexes").join(&entry.id);
+
+    // Yeni index mevcut ayarlarla başlasın.
+    let current_settings = state.current().db.get_settings().unwrap_or_default();
+    let seed_result = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&index_dir)
+            .map_err(|e| format!("Index klasörü oluşturulamadı: {e}"))?;
+        let db = IndexDb::open(db_path.clone())?;
+        db.update_settings(&current_settings)?;
+        db.checkpoint_wal();
+        Ok(())
+    })();
+    if let Err(e) = seed_result {
+        state.registry_lock().remove(&entry.id);
+        let _ = std::fs::remove_dir_all(&index_dir);
+        return Err(format!("Yeni index oluşturulamadı: {e}"));
+    }
+
+    if let Err(e) = perform_switch(&app, &state, &entry.id) {
+        // Eski index'e geri dönüldü; yeni boş index kaydını ve klasörünü temizle.
+        state.registry_lock().remove(&entry.id);
+        let _ = std::fs::remove_dir_all(&index_dir);
+        return Err(e);
+    }
+    Ok(list_indexes_inner(&state))
+    })
+    .await
+    .map_err(|e| format!("Index oluşturma görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_index(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Vec<IndexInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+    let state = app.state::<AppState>();
+    let _guard = state.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = {
+        let reg = state.registry_lock();
+        if reg.get(&id).is_none() {
+            return Err("Index bulunamadı.".to_string());
+        }
+        reg.index_dir(&id)
+    };
+    // Bu index üzerinde süren ("Tüm indexler" kapsamındaki) aramaları iptal et.
+    cancel_all_inflight_searches(&state);
+    let active_id = state.current().index_id.clone();
+    let mut renamed_old: Option<(String, String)> = None;
+    let mut created_fresh: Option<String> = None;
+
+    if active_id == id {
+        // Başka bir index varsa en son kullanılana geç; yoksa yeni boş "Genel" oluştur.
+        let other = {
+            let reg = state.registry_lock();
+            reg.entries()
+                .iter()
+                .filter(|e| e.id != id)
+                .max_by_key(|e| e.last_used_at)
+                .map(|e| e.id.clone())
+        };
+        let target_id = match other {
+            Some(t) => t,
+            None => {
+                let settings = state.current().db.get_settings().unwrap_or_default();
+                let fresh = {
+                    let mut reg = state.registry_lock();
+                    let old_name = reg.get(&id).map(|e| e.name.clone()).unwrap_or_default();
+                    if old_name.eq_ignore_ascii_case(DEFAULT_INDEX_NAME) {
+                        let _ = reg.force_rename(&id, "Genel (siliniyor)");
+                        renamed_old = Some((id.clone(), old_name));
+                    }
+                    reg.create(DEFAULT_INDEX_NAME)?
+                };
+                if let Some(p) = state.registry_lock().db_path_for(&fresh.id) {
+                    if let Ok(db) = IndexDb::open(p) {
+                        let _ = db.update_settings(&settings);
+                        db.checkpoint_wal();
+                    }
+                }
+                created_fresh = Some(fresh.id.clone());
+                fresh.id
+            }
+        };
+        if let Err(e) = perform_switch(&app, &state, &target_id) {
+            // Geçici değişiklikleri geri al.
+            let mut reg = state.registry_lock();
+            if let Some((old_id, old_name)) = renamed_old.take() {
+                let _ = reg.force_rename(&old_id, &old_name);
+            }
+            if let Some(fresh_id) = created_fresh.take() {
+                reg.remove(&fresh_id);
+                drop(reg);
+                let _ = std::fs::remove_dir_all(state.data_dir.join("indexes").join(&fresh_id));
+            }
+            return Err(e);
+        }
+    }
+
+    // Klasörü sil (kısa süreli dosya kilidi kalıntısına karşı birkaç deneme).
+    let mut last_err = String::new();
+    let mut removed = false;
+    if dir.exists() {
+        for _ in 0..25 {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(_) => {
+                    removed = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    removed = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    } else {
+        removed = true;
+    }
+    if !removed {
+        if let Some((old_id, old_name)) = renamed_old {
+            let _ = state.registry_lock().force_rename(&old_id, &old_name);
+        }
+        return Err(format!(
+            "Index'in dosyaları silinemedi (bazı dosyalar hâlâ kullanımda olabilir): {last_err}. Kayıt korundu; kısa süre sonra tekrar deneyin."
+        ));
+    }
+    state.registry_lock().remove(&id);
+    Ok(list_indexes_inner(&state))
+    })
+    .await
+    .map_err(|e| format!("Index silme görevi hatası: {e}"))?
+}
+
+// ---------------------------------------------------------------------------
+// "Tüm indexlerde ara" desteği
+// ---------------------------------------------------------------------------
+
+fn sort_merged_records(records: &mut [SearchResultRecord], sort_by: Option<&str>) {
+    use std::cmp::Ordering as O;
+    fn cmp_lower(a: &str, b: &str) -> O {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+    fn score_desc(a: &SearchResultRecord, b: &SearchResultRecord) -> O {
+        b.score.partial_cmp(&a.score).unwrap_or(O::Equal)
+    }
+    records.sort_by(|a, b| {
+        let primary = match sort_by {
+            Some("mtime_desc") => b
+                .last_modify
+                .cmp(&a.last_modify)
+                .then_with(|| score_desc(a, b)),
+            Some("mtime_asc") => a
+                .last_modify
+                .cmp(&b.last_modify)
+                .then_with(|| score_desc(a, b)),
+            Some("size_desc") => b.size.cmp(&a.size).then_with(|| score_desc(a, b)),
+            Some("size_asc") => a.size.cmp(&b.size).then_with(|| score_desc(a, b)),
+            Some("name_asc") => cmp_lower(&a.name, &b.name),
+            Some("name_desc") => cmp_lower(&b.name, &a.name),
+            Some("ext_asc") => {
+                cmp_lower(&a.ext, &b.ext).then_with(|| cmp_lower(&a.name, &b.name))
+            }
+            Some("ext_desc") => {
+                cmp_lower(&b.ext, &a.ext).then_with(|| cmp_lower(&a.name, &b.name))
+            }
+            Some("path_asc") => {
+                cmp_lower(&a.dir, &b.dir).then_with(|| cmp_lower(&a.name, &b.name))
+            }
+            Some("path_desc") => {
+                cmp_lower(&b.dir, &a.dir).then_with(|| cmp_lower(&a.name, &b.name))
+            }
+            _ => score_desc(a, b).then_with(|| b.last_modify.cmp(&a.last_modify)),
+        };
+        primary
+            .then_with(|| a.index_id.cmp(&b.index_id))
+            .then_with(|| a.fid.cmp(&b.fid))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+}
+
+fn run_scoped_search(state: &AppState, request: &SearchRequest) -> Result<SearchResponse, String> {
+    if request.index_scope.as_deref() != Some("all") {
+        return state.db().search(request);
+    }
+
+    let started = Instant::now();
+    let epoch = state.all_search_epoch.load(Ordering::SeqCst);
+    let session_id = request
+        .session_id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let request_id = request.request_id.unwrap_or(1);
+    let offset = request.offset;
+    let limit = request.limit.max(1);
+    let needed = offset.saturating_add(limit);
+    let active = state.current();
+    let targets: Vec<(String, String, PathBuf)> = {
+        let reg = state.registry_lock();
+        reg.entries()
+            .iter()
+            .filter_map(|e| reg.db_path_for(&e.id).map(|p| (e.id.clone(), e.name.clone(), p)))
+            .collect()
+    };
+
+    let mut merged: Vec<SearchResultRecord> = Vec::new();
+    let mut total_hits = 0usize;
+    let mut category_counts: HashMap<String, usize> = HashMap::new();
+    let mut fts_query = String::new();
+    let mut parsed_terms: Vec<String> = Vec::new();
+    let mut query_error: Option<String> = None;
+    let mut cancelled = false;
+
+    for (idx_id, idx_name, db_path) in targets {
+        if state.all_search_epoch.load(Ordering::SeqCst) != epoch {
+            cancelled = true;
+            break;
+        }
+        let is_active = idx_id == active.index_id;
+        let db: Arc<IndexDb> = if is_active {
+            Arc::clone(&active.db)
+        } else {
+            if !db_path.exists() {
+                continue;
+            }
+            match IndexDb::open(db_path) {
+                Ok(d) => {
+                    let arc = Arc::new(d);
+                    state
+                        .extra_search_dbs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((idx_id.clone(), Arc::clone(&arc)));
+                    arc
+                }
+                Err(e) => {
+                    if query_error.is_none() {
+                        query_error = Some(format!("{idx_name}: {e}"));
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let mut chunk_offset = 0usize;
+        let mut db_total: Option<usize> = None;
+        loop {
+            if state.all_search_epoch.load(Ordering::SeqCst) != epoch {
+                cancelled = true;
+                break;
+            }
+            let want = (needed - chunk_offset).min(500);
+            if want == 0 {
+                break;
+            }
+            let mut sub = request.clone();
+            sub.offset = chunk_offset;
+            sub.limit = want;
+            sub.index_scope = None;
+            sub.record_history = request.record_history && chunk_offset == 0;
+            match db.search(&sub) {
+                Ok(mut resp) => {
+                    if resp.cancelled {
+                        cancelled = true;
+                    }
+                    if db_total.is_none() {
+                        db_total = Some(resp.total_hits);
+                        total_hits = total_hits.saturating_add(resp.total_hits);
+                        for (k, v) in resp.category_counts.drain() {
+                            *category_counts.entry(k).or_insert(0) += v;
+                        }
+                        if fts_query.is_empty() {
+                            fts_query = resp.fts_query.clone();
+                        }
+                        if parsed_terms.is_empty() {
+                            parsed_terms = resp.parsed_terms.clone();
+                        }
+                        if query_error.is_none() && resp.query_error.is_some() {
+                            query_error = resp.query_error.clone();
+                        }
+                    }
+                    let got = resp.records.len();
+                    for mut rec in resp.records {
+                        rec.fid = format!("{idx_id}:{}", rec.fid);
+                        rec.index_id = Some(idx_id.clone());
+                        rec.index_name = Some(idx_name.clone());
+                        merged.push(rec);
+                    }
+                    chunk_offset += got;
+                    if got == 0 || got < want || chunk_offset >= needed {
+                        break;
+                    }
+                    if let Some(t) = db_total {
+                        if chunk_offset >= t {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if query_error.is_none() {
+                        query_error = Some(format!("{idx_name}: {e}"));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !is_active {
+            let mut extras = state
+                .extra_search_dbs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            extras.retain(|(id, _)| id != &idx_id);
+        }
+        if cancelled {
+            break;
+        }
+    }
+
+    sort_merged_records(&mut merged, request.sort_by.as_deref());
+    let records: Vec<SearchResultRecord> = merged.into_iter().skip(offset).take(limit).collect();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    Ok(SearchResponse {
+        session_id,
+        request_id,
+        total_hits,
+        elapsed_ms,
+        records,
+        fts_query,
+        parsed_terms,
+        query_error,
+        cancelled,
+        category_counts,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,16 +756,17 @@ pub fn apply_windows_startup(enabled: bool) -> Result<(), String> {
 
 #[tauri::command]
 pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStatus, String> {
-    let (indexed_files, total_bytes, root_count) = state.db.get_stats()?;
-    let settings = state.db.get_settings().unwrap_or_default();
-    let db_path = state.db.db_path().to_string_lossy().to_string();
-    let db_dir = state
-        .db
+    let session = state.current();
+    let db = &session.db;
+    let (indexed_files, total_bytes, root_count) = db.get_stats()?;
+    let settings = db.get_settings().unwrap_or_default();
+    let db_path = db.db_path().to_string_lossy().to_string();
+    let db_dir = db
         .db_path()
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let (http_api_running, http_api_url, http_lan_url) = state.http_api.is_running();
+    let (http_api_running, http_api_url, http_lan_url) = session.http_api.is_running();
     let detected_lan_ips = mimoscan_engine::http_api::list_lan_ips();
     let detected_lan_ip = detected_lan_ips.first().cloned().unwrap_or_default();
 
@@ -238,9 +777,9 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         db_dir,
         indexed_files,
         total_bytes,
-        db_file_bytes: state.db.get_db_file_size(),
+        db_file_bytes: db.get_db_file_size(),
         root_count,
-        watcher_active: state.indexer.is_watcher_active(),
+        watcher_active: session.indexer.is_watcher_active(),
         ocr_enabled: settings.ocr_enabled,
         ocr_engine: settings.ocr_engine,
         http_api_running,
@@ -249,30 +788,34 @@ pub fn is_search_engine_started(state: State<'_, AppState>) -> Result<EngineStat
         detected_lan_ip,
         detected_lan_ips,
         available_ocr_engines: detect_ocr_engines(),
-        progress: state.indexer.progress_snapshot(),
+        progress: session.indexer.progress_snapshot(),
     })
 }
 
 #[tauri::command]
 pub async fn search(
-    state: State<'_, AppState>,
+    app: tauri::AppHandle,
     request: SearchRequest,
 ) -> Result<SearchResponse, String> {
-    let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.search(&request))
-        .await
-        .map_err(|e| format!("Arama görevi hatası: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        run_scoped_search(&state, &request)
+    })
+    .await
+    .map_err(|e| format!("Arama görevi hatası: {e}"))?
 }
 
 #[tauri::command]
 pub async fn get_result(
-    state: State<'_, AppState>,
+    app: tauri::AppHandle,
     request: SearchRequest,
 ) -> Result<SearchResponse, String> {
-    let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.search(&request))
-        .await
-        .map_err(|e| format!("Arama görevi hatası: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        run_scoped_search(&state, &request)
+    })
+    .await
+    .map_err(|e| format!("Arama görevi hatası: {e}"))?
 }
 
 #[tauri::command]
@@ -283,9 +826,14 @@ pub async fn get_fragment(
     limit: Option<usize>,
     use_regex: Option<bool>,
 ) -> Result<GetFragmentResponse, String> {
-    let db = Arc::clone(&state.db);
+    let (db, real_fid) = resolve_fid_target(&state, &fid)?;
     tauri::async_runtime::spawn_blocking(move || {
-        db.get_fragments(&fid, &query, limit.unwrap_or(5), use_regex.unwrap_or(false))
+        db.get_fragments(
+            &real_fid,
+            &query,
+            limit.unwrap_or(5),
+            use_regex.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| format!("Fragment görevi hatası: {e}"))?
@@ -299,10 +847,10 @@ pub async fn get_fragment_all(
     limit: Option<usize>,
     use_regex: Option<bool>,
 ) -> Result<GetFragmentResponse, String> {
-    let db = Arc::clone(&state.db);
+    let (db, real_fid) = resolve_fid_target(&state, &fid)?;
     tauri::async_runtime::spawn_blocking(move || {
         db.get_fragments(
-            &fid,
+            &real_fid,
             &query,
             limit.unwrap_or(150),
             use_regex.unwrap_or(false),
@@ -317,8 +865,8 @@ pub async fn get_raw_text_by_fid(
     state: State<'_, AppState>,
     fid: String,
 ) -> Result<RawTextResponse, String> {
-    let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.get_raw_text_by_fid(&fid))
+    let (db, real_fid) = resolve_fid_target(&state, &fid)?;
+    tauri::async_runtime::spawn_blocking(move || db.get_raw_text_by_fid(&real_fid))
         .await
         .map_err(|e| format!("Önizleme görevi hatası: {e}"))?
 }
@@ -330,20 +878,26 @@ pub async fn get_text_window(
     start_line: usize,
     line_count: usize,
 ) -> Result<TextWindowResponse, String> {
-    let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || db.get_text_window(&fid, start_line, line_count))
-        .await
-        .map_err(|e| format!("Metin penceresi görevi hatası: {e}"))?
+    let (db, real_fid) = resolve_fid_target(&state, &fid)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        db.get_text_window(&real_fid, start_line, line_count)
+    })
+    .await
+    .map_err(|e| format!("Metin penceresi görevi hatası: {e}"))?
 }
 
 #[tauri::command]
 pub fn reindex_single_file(state: State<'_, AppState>, fid: String) -> Result<bool, String> {
-    state.indexer.reindex_single_file(&fid)
+    let (db, real_fid, inactive_id) = resolve_fid_target_ex(&state, &fid)?;
+    match inactive_id {
+        None => state.indexer().reindex_single_file(&real_fid),
+        Some(_) => IndexerService::new(db).reindex_single_file(&real_fid),
+    }
 }
 
 #[tauri::command]
 pub fn sync_index(state: State<'_, AppState>, target_root: Option<String>) -> Result<bool, String> {
-    Ok(state.indexer.start_background_sync(target_root))
+    Ok(state.indexer().start_background_sync(target_root))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -371,8 +925,9 @@ pub async fn restore_index_from(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<mimoscan_engine::db::maintenance::RestoreResult, String> {
-    let indexer = Arc::clone(&state.indexer);
-    let db = Arc::clone(&state.db);
+    let session = state.current();
+    let indexer = Arc::clone(&session.indexer);
+    let db = Arc::clone(&session.db);
     tauri::async_runtime::spawn_blocking(move || {
         if indexer.is_syncing() {
             return Err(
@@ -391,8 +946,9 @@ pub async fn restore_index_from(
 
 #[tauri::command]
 pub async fn rebuild_index(state: State<'_, AppState>) -> Result<RebuildResult, String> {
-    let indexer = Arc::clone(&state.indexer);
-    let db = Arc::clone(&state.db);
+    let session = state.current();
+    let indexer = Arc::clone(&session.indexer);
+    let db = Arc::clone(&session.db);
     tauri::async_runtime::spawn_blocking(move || {
         if indexer.is_syncing() {
             return Err(
@@ -422,7 +978,7 @@ pub async fn preview_index_scan(
     state: State<'_, AppState>,
     target_root: Option<String>,
 ) -> Result<mimoscan_engine::scan_preview::ScanPreviewReport, String> {
-    let indexer = Arc::clone(&state.indexer);
+    let indexer = state.indexer();
     tauri::async_runtime::spawn_blocking(move || indexer.run_scan_preview(target_root.as_deref()))
         .await
         .map_err(|e| format!("Tarama önizleme görevi hatası: {e}"))?
@@ -430,19 +986,20 @@ pub async fn preview_index_scan(
 
 #[tauri::command]
 pub fn cancel_scan_preview(state: State<'_, AppState>) {
-    state.indexer.cancel_scan_preview();
+    state.indexer().cancel_scan_preview();
 }
 
 #[tauri::command]
 pub fn cancel_search(state: State<'_, AppState>) {
-    state.db.cancel_active_searches();
+    cancel_all_inflight_searches(&state);
+    state.db().cancel_active_searches();
 }
 
 #[tauri::command]
 pub async fn check_index_integrity(
     state: State<'_, AppState>,
 ) -> Result<mimoscan_engine::db::maintenance::IntegrityReport, String> {
-    let db = Arc::clone(&state.db);
+    let db = state.db();
     tauri::async_runtime::spawn_blocking(move || db.check_integrity())
         .await
         .map_err(|e| format!("Bütünlük kontrolü hatası: {e}"))?
@@ -452,7 +1009,7 @@ pub async fn check_index_integrity(
 pub async fn optimize_index(
     state: State<'_, AppState>,
 ) -> Result<mimoscan_engine::db::maintenance::OptimizeResult, String> {
-    let db = Arc::clone(&state.db);
+    let db = state.db();
     tauri::async_runtime::spawn_blocking(move || db.optimize_index())
         .await
         .map_err(|e| format!("Optimize görevi hatası: {e}"))?
@@ -466,7 +1023,7 @@ pub async fn backup_index_to(
     if path.trim().is_empty() {
         return Err("Yedek dosya yolu boş olamaz.".to_string());
     }
-    let db = Arc::clone(&state.db);
+    let db = state.db();
     tauri::async_runtime::spawn_blocking(move || db.backup_to(Path::new(&path)))
         .await
         .map_err(|e| format!("Yedekleme görevi hatası: {e}"))?
@@ -482,7 +1039,7 @@ pub struct RollbackResult {
 
 #[tauri::command]
 pub fn cancel_sync(state: State<'_, AppState>) -> Result<(), String> {
-    state.indexer.cancel_sync();
+    state.indexer().cancel_sync();
     Ok(())
 }
 
@@ -494,8 +1051,9 @@ pub async fn cancel_sync_and_rollback(
     added_roots: Option<Vec<String>>,
     preserved_roots: Option<Vec<String>>,
 ) -> Result<RollbackResult, String> {
-    let indexer = Arc::clone(&state.indexer);
-    let db = Arc::clone(&state.db);
+    let session = state.current();
+    let indexer = Arc::clone(&session.indexer);
+    let db = Arc::clone(&session.db);
     let added = added_roots.unwrap_or_default();
     let preserved = preserved_roots.unwrap_or_default();
 
@@ -546,18 +1104,18 @@ pub async fn cancel_sync_and_rollback(
 
 #[tauri::command]
 pub fn get_index_logs(state: State<'_, AppState>) -> Result<Vec<IndexLogEntry>, String> {
-    Ok(state.indexer.get_logs())
+    Ok(state.indexer().get_logs())
 }
 
 #[tauri::command]
 pub fn clear_index_logs(state: State<'_, AppState>) -> Result<(), String> {
-    state.indexer.clear_logs();
+    state.indexer().clear_logs();
     Ok(())
 }
 
 #[tauri::command]
 pub fn list_index_roots(state: State<'_, AppState>) -> Result<Vec<IndexRoot>, String> {
-    state.db.list_roots()
+    state.db().list_roots()
 }
 
 #[tauri::command]
@@ -570,25 +1128,26 @@ pub fn add_index_root(
     if trimmed.is_empty() || !Path::new(trimmed).exists() {
         return Err("Seçilen klasör bulunamadı.".to_string());
     }
-    let root = state.db.add_root(trimmed)?;
-    let _ = state.indexer.restart_watcher();
+    let root = state.db().add_root(trimmed)?;
+    let indexer = state.indexer();
+    let _ = indexer.restart_watcher();
     if sync_now.unwrap_or(true) {
-        state.indexer.start_background_sync(Some(root.path.clone()));
+        indexer.start_background_sync(Some(root.path.clone()));
     }
     Ok(root)
 }
 
 #[tauri::command]
 pub fn remove_index_root(state: State<'_, AppState>, id: i64) -> Result<usize, String> {
-    let removed = state.db.remove_root(id)?;
-    let _ = state.indexer.restart_watcher();
+    let removed = state.db().remove_root(id)?;
+    let _ = state.indexer().restart_watcher();
     Ok(removed)
 }
 
 #[tauri::command]
 pub fn toggle_index_root(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), String> {
-    state.db.toggle_root(id, enabled)?;
-    let _ = state.indexer.restart_watcher();
+    state.db().toggle_root(id, enabled)?;
+    let _ = state.indexer().restart_watcher();
     Ok(())
 }
 
@@ -599,7 +1158,7 @@ pub fn get_search_suggestions(
     limit: Option<usize>,
 ) -> Result<Vec<mimoscan_engine::models::SearchSuggestion>, String> {
     state
-        .db
+        .db()
         .get_search_suggestions(prefix.as_deref().unwrap_or(""), limit.unwrap_or(8))
 }
 
@@ -608,27 +1167,27 @@ pub fn get_search_history(
     state: State<'_, AppState>,
     limit: Option<usize>,
 ) -> Result<Vec<SearchHistoryItem>, String> {
-    state.db.get_search_history(limit.unwrap_or(20))
+    state.db().get_search_history(limit.unwrap_or(20))
 }
 
 #[tauri::command]
 pub fn clear_search_history(state: State<'_, AppState>) -> Result<(), String> {
-    state.db.clear_search_history()
+    state.db().clear_search_history()
 }
 
 #[tauri::command]
 pub fn list_saved_searches(state: State<'_, AppState>) -> Result<Vec<SavedSearch>, String> {
-    state.db.list_saved_searches()
+    state.db().list_saved_searches()
 }
 
 #[tauri::command]
 pub fn save_search(state: State<'_, AppState>, item: SavedSearch) -> Result<SavedSearch, String> {
-    state.db.save_search(&item)
+    state.db().save_search(&item)
 }
 
 #[tauri::command]
 pub fn delete_saved_search(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    state.db.delete_saved_search(id)
+    state.db().delete_saved_search(id)
 }
 
 #[tauri::command]
@@ -638,10 +1197,12 @@ pub fn set_ui_language(
     lang: String,
 ) -> Result<(), String> {
     let lang = if lang == "en" { "en" } else { "tr" };
-    let mut settings = state.db.get_settings()?;
+    let session = state.current();
+    let mut settings = session.db.get_settings()?;
     if settings.ui_language != lang {
         settings.ui_language = lang.to_string();
-        state.db.update_settings(&settings)?;
+        session.db.update_settings(&settings)?;
+        propagate_settings(&state, &settings, &session.index_id);
     }
     crate::rebuild_tray_menu(&app, lang)
 }
@@ -656,7 +1217,7 @@ pub fn test_exclusion_rule(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    state.db.get_settings()
+    state.db().get_settings()
 }
 
 #[tauri::command]
@@ -666,10 +1227,12 @@ pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
         settings.http_bind_all,
         &settings.http_access_token,
     )?;
-    state.db.update_settings(&settings)?;
+    let session = state.current();
+    session.db.update_settings(&settings)?;
+    propagate_settings(&state, &settings, &session.index_id);
     GLOBAL_HOTKEY_ENABLED.store(settings.global_hotkey_enabled, Ordering::Relaxed);
-    let _ = state.indexer.restart_watcher();
-    state.http_api.restart(
+    let _ = session.indexer.restart_watcher();
+    session.http_api.restart(
         settings.http_api_enabled,
         settings.http_api_port,
         settings.http_bind_all,
@@ -686,7 +1249,7 @@ pub async fn get_index_stats_report(
     search_filter: Option<String>,
     limit: Option<usize>,
 ) -> Result<IndexStatsReport, String> {
-    let db = Arc::clone(&state.db);
+    let db = state.db();
     tauri::async_runtime::spawn_blocking(move || {
         db.get_index_stats_report(
             status_filter.as_deref(),
@@ -778,10 +1341,45 @@ pub fn export_matching_snippets(
     query: String,
     use_regex: Option<bool>,
 ) -> Result<usize, String> {
-    let report =
-        state
-            .db
-            .export_matching_snippets_text(&fids, &query, use_regex.unwrap_or(false))?;
+    let active = state.current();
+    // fid'leri ait oldukları index'e göre grupla (Tüm indexler kapsamında karışık olabilir).
+    // Anahtar: None = aktif index, Some(index_id) = pasif index.
+    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for fid in &fids {
+        let (key, real) = split_fid(fid);
+        let group_key = match key {
+            Some(id) if id != active.index_id => Some(id.to_string()),
+            _ => None,
+        };
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == group_key) {
+            list.push(real);
+        } else {
+            groups.push((group_key, vec![real]));
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for (key, group) in groups {
+        let db = match key {
+            None => Arc::clone(&active.db),
+            Some(id) => {
+                let db_path = state
+                    .registry_lock()
+                    .db_path_for(&id)
+                    .ok_or_else(|| format!("Index bulunamadı: {id}"))?;
+                if !db_path.exists() {
+                    return Err("Bu belge, silinmiş bir index'e ait.".to_string());
+                }
+                Arc::new(IndexDb::open(db_path)?)
+            }
+        };
+        parts.push(db.export_matching_snippets_text(
+            &group,
+            &query,
+            use_regex.unwrap_or(false),
+        )?);
+    }
+    let report = parts.join("\n\n");
     std::fs::write(&path, report).map_err(|e| format!("Eşleşme raporu yazılamadı: {e}"))?;
     Ok(fids.len())
 }
@@ -921,7 +1519,7 @@ pub async fn merge_files_to_markdown_and_pdf(
     pdf_path: Option<String>,
     doc_title: Option<String>,
 ) -> Result<MergeExportResult, String> {
-    let db = Arc::clone(&state.db);
+    let db = state.db();
     tauri::async_runtime::spawn_blocking(move || {
         merge_files_to_markdown_and_pdf_sync(&db, paths, md_path, pdf_path, doc_title)
     })
@@ -1216,6 +1814,7 @@ pub fn move_files_to_dir(
         std::fs::create_dir_all(dest).map_err(|e| format!("Hedef klasör oluşturulamadı: {e}"))?;
     }
     let mut moved = 0usize;
+    let mut moved_paths: Vec<String> = Vec::new();
     for raw in paths {
         let src = Path::new(&raw);
         if !src.is_file() {
@@ -1236,8 +1835,32 @@ pub fn move_files_to_dir(
             false
         };
         if ok {
-            let _ = state.db.delete_by_path(&raw);
+            moved_paths.push(raw);
             moved += 1;
+        }
+    }
+    if !moved_paths.is_empty() {
+        // Taşınan dosyalar hangi index'te kayıtlıysa oradan da düşür (aktif + pasif index'ler).
+        let active = state.current();
+        for raw in &moved_paths {
+            let _ = active.db.delete_by_path(raw);
+        }
+        let others: Vec<PathBuf> = {
+            let reg = state.registry_lock();
+            reg.entries()
+                .iter()
+                .filter(|e| e.id != active.index_id)
+                .filter_map(|e| reg.db_path_for(&e.id))
+                .filter(|p| p.exists())
+                .collect()
+        };
+        for db_path in others {
+            if let Ok(db) = IndexDb::open(db_path) {
+                for raw in &moved_paths {
+                    let _ = db.delete_by_path(raw);
+                }
+                db.checkpoint_wal();
+            }
         }
     }
     Ok(moved)

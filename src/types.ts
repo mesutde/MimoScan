@@ -19,9 +19,24 @@ export interface SearchResultRecord {
   category: string;
   lineCount: number;
   exactMatch?: boolean;
+  /** "Tüm indexlerde ara" kapsamında kaydın geldiği index */
+  indexId?: string | null;
+  indexName?: string | null;
 }
 
 export type SearchMode = "exact_first" | "exact_only" | "broad";
+
+export interface IndexInfo {
+  id: string;
+  name: string;
+  active: boolean;
+  fileCount: number;
+  totalBytes: number;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+export type SearchScope = "active" | "all";
 
 export interface SearchRequest {
   query: string;
@@ -39,6 +54,7 @@ export interface SearchRequest {
   useRegex?: boolean;
   nameOnly?: boolean;
   searchMode?: SearchMode;
+  indexScope?: SearchScope;
 }
 
 export interface MergeExportResult {

@@ -56,11 +56,31 @@ pub struct IndexerService {
     preview_cancel: Arc<AtomicBool>,
     preview_running: Arc<AtomicBool>,
     on_preview: Mutex<Option<PreviewCallback>>,
+    /// Index değiştirilirken/silinirken bu oturuma ait tüm arka plan işleri durdurmak için.
+    shutdown: Arc<AtomicBool>,
+    /// Kapanışta hâlâ çalışan arka plan iş parçacığı sayısı (DB tutamaçları bırakılana kadar).
+    bg_workers: Arc<AtomicUsize>,
 }
 
 struct WatcherState {
     _watcher: RecommendedWatcher,
     stop_tx: mpsc::Sender<()>,
+}
+
+/// Bir arka plan iş parçacığı başlarken sayacı artırır, iş parçacığı bitince (Drop) azaltır.
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl WorkerGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl IndexerService {
@@ -80,6 +100,39 @@ impl IndexerService {
             preview_cancel: Arc::new(AtomicBool::new(false)),
             preview_running: Arc::new(AtomicBool::new(false)),
             on_preview: Mutex::new(None),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            bg_workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Bu oturumu kapatmaya başlar: zamanlayıcı/izleyici durdurulur, süren eşitleme ve
+    /// tarama önizlemesi iptal edilir. Kısa süre içinde tüm arka plan iş parçacıkları çıkar.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        self.preview_cancel.store(true, Ordering::SeqCst);
+        self.stop_watcher();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Kapanış tamamlanana kadar bekler: eşitleme, tarama önizlemesi ve tüm arka plan
+    /// iş parçacıkları bitmiş olmalıdır. Zaman aşımında false döner.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            let busy = self.syncing.load(Ordering::SeqCst)
+                || self.preview_running.load(Ordering::SeqCst)
+                || self.bg_workers.load(Ordering::SeqCst) > 0;
+            if !busy {
+                return true;
+            }
+            if started.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 
@@ -94,6 +147,9 @@ impl IndexerService {
     }
 
     pub fn run_scan_preview(&self, target_root: Option<&str>) -> Result<ScanPreviewReport, String> {
+        if self.is_shutdown() {
+            return Err("Bu index artık etkin değil.".to_string());
+        }
         if self
             .preview_running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -166,13 +222,27 @@ impl IndexerService {
     }
 
     pub fn start_scheduler(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
         let svc = Arc::clone(self);
+        let worker_guard = WorkerGuard::new(&self.bg_workers);
         std::thread::spawn(move || {
+            let _worker_guard = worker_guard;
             let mut last_interval_run = Instant::now();
             let mut last_daily_date: Option<String> = None;
 
             loop {
-                std::thread::sleep(Duration::from_secs(30));
+                // 30 saniyelik bekleme; kapanış sinyali gelirse en fazla 1 saniye içinde çık.
+                for _ in 0..30 {
+                    if svc.shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if svc.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
                 let Ok(settings) = svc.db.get_settings() else {
                     continue;
                 };
@@ -268,6 +338,9 @@ impl IndexerService {
     }
 
     pub fn start_background_sync(self: &Arc<Self>, target_root: Option<String>) -> bool {
+        if self.is_shutdown() {
+            return false;
+        }
         if self
             .syncing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -278,14 +351,21 @@ impl IndexerService {
         self.cancel_requested.store(false, Ordering::SeqCst);
 
         let svc = Arc::clone(self);
+        let worker_guard = WorkerGuard::new(&self.bg_workers);
         std::thread::spawn(move || {
-            let _ = svc.run_sync_blocking(target_root.as_deref());
+            let _worker_guard = worker_guard;
+            if !svc.shutdown.load(Ordering::SeqCst) {
+                let _ = svc.run_sync_blocking(target_root.as_deref());
+            }
             svc.syncing.store(false, Ordering::SeqCst);
         });
         true
     }
 
     pub fn run_sync_blocking(&self, target_root: Option<&str>) -> Result<(), String> {
+        if self.is_shutdown() {
+            return Ok(());
+        }
         self.last_cancelled.store(false, Ordering::SeqCst);
         let settings = self.db.get_settings()?;
         let max_bytes = settings.max_file_size_mb.max(1) * 1024 * 1024;
@@ -971,6 +1051,9 @@ impl IndexerService {
 
     pub fn restart_watcher(self: &Arc<Self>) -> Result<(), String> {
         self.stop_watcher();
+        if self.is_shutdown() {
+            return Ok(());
+        }
 
         let settings = self.db.get_settings()?;
         if !settings.watch_enabled {
@@ -1022,14 +1105,16 @@ impl IndexerService {
 
         let db = Arc::clone(&self.db);
         let svc = Arc::clone(self);
+        let worker_guard = WorkerGuard::new(&self.bg_workers);
         self.watcher_active.store(true, Ordering::Relaxed);
 
         std::thread::spawn(move || {
+            let _worker_guard = worker_guard;
             let mut dirty_paths: HashSet<PathBuf> = HashSet::new();
             let mut last_event_at: Option<Instant> = None;
 
             loop {
-                if stop_rx.try_recv().is_ok() {
+                if stop_rx.try_recv().is_ok() || svc.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
 

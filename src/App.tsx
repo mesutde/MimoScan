@@ -7,7 +7,6 @@ import React, {
   useState,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   BarChart3,
@@ -23,7 +22,6 @@ import {
   FolderInput,
   FolderPlus,
   FolderSearch,
-  Heart,
   HelpCircle,
   Languages,
   LayoutList,
@@ -47,6 +45,7 @@ import { CombineExportModal,
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { FoldersModal } from "./components/FoldersModal";
 import { IndexMaintenanceModal } from "./components/IndexMaintenanceModal";
+import { IndexMenu } from "./components/IndexMenu";
 import { HighlightBySpans } from "./components/HighlightText";
 import { formatBytes, formatDate, PreviewPane } from "./components/PreviewPane";
 import { SettingsModal } from "./components/SettingsModal";
@@ -61,6 +60,7 @@ import type {
   AppSettings,
   EngineStatus,
   FragmentHit,
+  IndexInfo,
   IndexLogEntry,
   IndexProgressEvent,
   IndexRoot,
@@ -71,6 +71,7 @@ import type {
   SearchProgressEvent,
   SearchResponse,
   SearchResultRecord,
+  SearchScope,
   SearchSuggestion,
 } from "./types";
 
@@ -105,6 +106,7 @@ type SearchOverrides = {
   datePreset?: string;
   filterDir?: string;
   sortBy?: string;
+  indexScope?: SearchScope;
 };
 
 export function App() {
@@ -131,6 +133,10 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [history, setHistory] = useState<SearchHistoryItem[]>([]);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
+  const [indexes, setIndexes] = useState<IndexInfo[]>([]);
+  const [searchScope, setSearchScope] = useState<SearchScope>("active");
+  const [indexBusy, setIndexBusy] = useState(false);
+  const [indexBusyMsg, setIndexBusyMsg] = useState<string | null>(null);
 
   const [searchResp, setSearchResp] = useState<SearchResponse | null>(null);
   const [records, setRecords] = useState<SearchResultRecord[]>([]);
@@ -146,6 +152,7 @@ export function App() {
   const [appConfirm, setAppConfirm] = useState<{
     title: string;
     message: string;
+    warning?: string | null;
     confirmLabel: string;
     onConfirm: () => void | Promise<void>;
   } | null>(null);
@@ -177,17 +184,6 @@ export function App() {
   const [saveNameInput, setSaveNameInput] = useState("");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [splitPct, setSplitPct] = useState(50);
-
-  const [showDedication, setShowDedication] = useState<boolean>(() => {
-    try {
-      return (
-        (localStorage.getItem("mimoscan-dedication-dismissed") ??
-          localStorage.getItem("anytext-dedication-dismissed")) !== "1"
-      );
-    } catch {
-      return true;
-    }
-  });
 
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -236,13 +232,14 @@ export function App() {
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [st, rts, cfg, hist, initLogs, saved] = await Promise.all([
+      const [st, rts, cfg, hist, initLogs, saved, idxList] = await Promise.all([
         api.isSearchEngineStarted(),
         api.listIndexRoots(),
         api.getSettings(),
         api.getSearchHistory(15),
         api.getIndexLogs(),
         api.listSavedSearches(),
+        api.listIndexes(),
       ]);
       setStatus(st);
       setProgress(st.progress);
@@ -251,6 +248,7 @@ export function App() {
       setHistory(hist);
       setLogs(initLogs);
       setSavedSearches(saved);
+      setIndexes(idxList);
     } catch (err) {
       console.error(err);
     }
@@ -428,6 +426,7 @@ export function App() {
           useRegex: ov?.useRegex ?? useRegex,
           nameOnly: ov?.nameOnly ?? nameOnly,
           searchMode: ov?.searchMode ?? searchMode,
+          indexScope: ov?.indexScope ?? searchScope,
         });
 
         if (reqId !== requestCounterRef.current) return;
@@ -476,6 +475,7 @@ export function App() {
       useRegex,
       nameOnly,
       searchMode,
+      searchScope,
       showToast,
       t,
     ]
@@ -634,6 +634,7 @@ export function App() {
   };
 
   const handleAddFolder = async () => {
+    if (indexBusy) return;
     const picked = await api.pickFolder();
     if (!picked) return;
     try {
@@ -702,6 +703,7 @@ export function App() {
   };
 
   const handleStartSyncAll = async () => {
+    if (indexBusy) return;
     clearRollbackTracking();
     try {
       await api.syncIndex(null);
@@ -734,6 +736,137 @@ export function App() {
       setCancelling(false);
       await refreshMetadata();
     }
+  };
+
+  const resetSearchForIndexChange = () => {
+    // Devam eden arama yanıtlarını geçersiz kıl
+    requestCounterRef.current += 1;
+    cancelInFlightRef.current = false;
+    clearRollbackTracking();
+    setQuery("");
+    setCommittedQuery("");
+    setSearchResp(null);
+    setRecords([]);
+    setSearching(false);
+    setSearchProgress(null);
+    setSearchCancelling(false);
+    setSelectedRecord(null);
+    setSelectedItems([]);
+    setRawText(null);
+    setFragments([]);
+    setTotalFragments(0);
+    setPreviewLoading(false);
+    setResultFilter("");
+    setSuggestions([]);
+    setSuggestionsOpen(false);
+    setSuggestionIndex(-1);
+    setShowHistory(false);
+    setShowPresets(false);
+    setShowSavePopover(false);
+    setFoldersModalOpen(false);
+    setMaintenanceModalOpen(false);
+    setStatsModalOpen(false);
+    setCombineModalMode("closed");
+    setStandaloneMergeItems([]);
+  };
+
+  const rerunSearchForScope = (nextScope: SearchScope) => {
+    if (!committedQuery.trim()) return;
+    executeSearch(committedQuery, {
+      offset: 0,
+      append: false,
+      overrides: { indexScope: nextScope },
+    });
+  };
+
+  const handleSelectAllIndexes = () => {
+    if (indexBusy || searchScope === "all") return;
+    setSearchScope("all");
+    rerunSearchForScope("all");
+  };
+
+  const handleSelectIndex = async (id: string) => {
+    if (indexBusy) return;
+    const active = indexes.find((ix) => ix.active) ?? null;
+    if (active?.id === id) {
+      if (searchScope !== "active") {
+        setSearchScope("active");
+        rerunSearchForScope("active");
+      }
+      return;
+    }
+    const target = indexes.find((ix) => ix.id === id);
+    setIndexBusy(true);
+    setIndexBusyMsg(t.indexSwitching);
+    try {
+      const updated = await api.switchIndex(id);
+      setIndexes(updated);
+      setSearchScope("active");
+      resetSearchForIndexChange();
+      await refreshMetadata();
+      if (target) showToast(t.indexSwitchedToast(target.name));
+    } catch (err) {
+      showToast(String(err));
+      await refreshMetadata();
+    } finally {
+      setIndexBusy(false);
+      setIndexBusyMsg(null);
+    }
+  };
+
+  const handleCreateIndex = async (name: string) => {
+    if (indexBusy) throw t.indexSwitching;
+    setIndexBusy(true);
+    setIndexBusyMsg(t.indexSwitching);
+    try {
+      const updated = await api.createIndex(name);
+      setIndexes(updated);
+      setSearchScope("active");
+      resetSearchForIndexChange();
+      await refreshMetadata();
+      showToast(t.indexCreatedToast(name.trim()));
+    } catch (err) {
+      // Hata mesajı IndexMenu içindeki oluşturma formunda gösterilir.
+      await refreshMetadata().catch(() => {});
+      throw String(err);
+    } finally {
+      setIndexBusy(false);
+      setIndexBusyMsg(null);
+    }
+  };
+
+  const handleDeleteActiveIndex = () => {
+    if (indexBusy) return;
+    const active = indexes.find((ix) => ix.active) ?? null;
+    if (!active) return;
+    const target = active;
+    setAppConfirm({
+      title: t.indexDeleteTitle(target.name),
+      message: t.indexDeleteMessage(
+        target.name,
+        target.fileCount,
+        formatBytes(target.totalBytes)
+      ),
+      warning: t.indexDeleteWarning,
+      confirmLabel: t.indexDeleteBtn,
+      onConfirm: async () => {
+        setIndexBusy(true);
+        setIndexBusyMsg(t.indexDeleting);
+        try {
+          await api.deleteIndex(target.id);
+          setSearchScope("active");
+          resetSearchForIndexChange();
+          await refreshMetadata();
+          showToast(t.indexDeletedToast(target.name));
+        } catch (err) {
+          showToast(String(err));
+          await refreshMetadata();
+        } finally {
+          setIndexBusy(false);
+          setIndexBusyMsg(null);
+        }
+      },
+    });
   };
 
   const handleToggleOcrQuick = async () => {
@@ -1362,9 +1495,22 @@ export function App() {
         </div>
 
         <div className="top-actions">
+          <IndexMenu
+            indexes={indexes}
+            scope={searchScope}
+            activeIndex={indexes.find((ix) => ix.active) ?? null}
+            busy={indexBusy}
+            busyLabel={indexBusyMsg}
+            t={t}
+            onSelectAll={handleSelectAllIndexes}
+            onSelectIndex={handleSelectIndex}
+            onCreate={handleCreateIndex}
+            onDelete={handleDeleteActiveIndex}
+          />
           <button
             className="btn btn-primary btn-icon-only"
             onClick={handleAddFolder}
+            disabled={indexBusy}
             title={t.addFolder}
             aria-label={t.addFolder}
           >
@@ -1372,7 +1518,7 @@ export function App() {
           </button>
           <button
             className="btn"
-            disabled={progress.running || roots.length === 0}
+            disabled={progress.running || roots.length === 0 || indexBusy}
             onClick={handleStartSyncAll}
             title="F5"
           >
@@ -1406,6 +1552,7 @@ export function App() {
           </button>
           <button
             className="btn"
+            disabled={indexBusy}
             onClick={() => setFoldersModalOpen(true)}
           >
             <FolderCog size={15} /> {t.folders} ({roots.length})
@@ -1894,6 +2041,14 @@ export function App() {
                               {t.prefixMatchPill}
                             </span>
                           )}
+                          {searchScope === "all" && rec.indexName && (
+                            <span
+                              className="index-source-badge"
+                              title={`${t.indexMenuTitle}: ${rec.indexName}`}
+                            >
+                              {rec.indexName}
+                            </span>
+                          )}
                         </td>
                         <td className="td-ext">.{rec.ext}</td>
                         <td className="td-dir" title={rec.dir}>
@@ -1968,6 +2123,14 @@ export function App() {
                         {rec.exactMatch === false && (
                           <span className="prefix-match-badge">
                             {t.prefixMatchPill}
+                          </span>
+                        )}
+                        {searchScope === "all" && rec.indexName && (
+                          <span
+                            className="index-source-badge"
+                            title={`${t.indexMenuTitle}: ${rec.indexName}`}
+                          >
+                            {rec.indexName}
                           </span>
                         )}
                       </div>
@@ -2064,44 +2227,6 @@ export function App() {
           />
         </section>
       </main>
-
-      {/* Dismissible Bottom Dedication Panel */}
-      {showDedication && (
-        <div className="bottom-dedication-bar">
-          <div className="bottom-dedication-content">
-            <Heart size={13} className="heart-icon" />
-            <span>
-              {t.dedicationBefore}
-              <a
-                href="https://github.com/mesutde/MimoScan"
-                className="dedication-link"
-                title="https://github.com/mesutde/MimoScan"
-                onClick={(e) => {
-                  e.preventDefault();
-                  openUrl("https://github.com/mesutde/MimoScan").catch(() => {});
-                }}
-              >
-                {t.dedicationLinkText}
-              </a>
-              {t.dedicationAfter}
-            </span>
-          </div>
-          <button
-            className="icon-clear"
-            onClick={() => {
-              setShowDedication(false);
-              try {
-                localStorage.setItem("mimoscan-dedication-dismissed", "1");
-              } catch {
-                // ignore
-              }
-            }}
-            title={t.close}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
 
       {/* Bottom Status Bar */}
       <footer className="status-bar">
@@ -2223,6 +2348,7 @@ export function App() {
         open={appConfirm !== null}
         title={appConfirm?.title ?? ""}
         message={appConfirm?.message ?? ""}
+        warning={appConfirm?.warning ?? null}
         confirmLabel={appConfirm?.confirmLabel ?? ""}
         cancelLabel={t.cancel}
         icon={<HelpCircle size={20} />}

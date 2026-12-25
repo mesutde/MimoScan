@@ -1,12 +1,12 @@
 <img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/2847a625-9155-4e7b-9224-783704f687d0" />
 
 
-# MimoScan v0.8.0
+# MimoScan v0.9.0
 
 **Hızlı, Taşınabilir, Çevrimdışı (Offline) Masaüstü Tam Metin Arama ve Belge Arşivi Motoru**  
 **Fast, Portable, Offline Desktop Full-Text Search & Document Archive Engine**
 
-[![Release](https://img.shields.io/badge/version-v0.8.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
+[![Release](https://img.shields.io/badge/version-v0.9.0-blue.svg)](https://github.com/mesutde/MimoScan/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](https://github.com/mesutde/MimoScan/releases)
 
@@ -58,12 +58,23 @@
   - İndekslenen dosyalar küçük gruplar hâlinde anında WAL veritabanına işlenir; işlem yarıda kesilse bile tamamlanan dosyalar bir daha baştan taranmaz.
 - **Yerel (LAN) ve Uzak Web Arayüzü + MCP/JSON-RPC Sunucusu**:
   - Yerleşik HTTP sunucusu üzerinden aynı ağdaki (`http://<LAN-IP>:<port>`) veya tünel (`Cloudflare Tunnel` / `Tailscale` / Port Yönlendirme) aracılığıyla uzak cihazlardan tarayıcı ile arama ve dosya indirme (`GET /`, `/api/search`, `/download`, `/rpc`, `/mcp`), isteğe bağlı PIN/Token korumasıyla.
+- **Çoklu Arama Index'leri (İş / Okul / Ev / Geçici) & Tüm Index'lerde Arama**:
+  - Sağ üstteki index menüsünden her biri kendi klasör listesine ve arama veritabanına sahip ayrı index'ler oluşturulur (örn. İş, Okul, Ev veya arkadaşınızın getirdiği dosyalar için geçici bir index); arama yalnızca seçili index'te ya da **Tüm indexler** kapsamında birlikte yapılır.
+  - **Tüm indexler** kapsamında sonuçlar geldikleri index'in rozetiyle gösterilir; önizleme ve dosya işlemleri tüm index'ler için çalışır.
+  - Aktif index'in yanındaki çöp kutusu düğmesiyle index tek onayla silinir; yalnızca o index'e ait arama veritabanı silinir, **orijinal dosyalara ve klasörlere dokunulmaz**. OCR, web sunucu, dil gibi uygulama ayarları tüm index'lerde ortaktır.
 - **Windows Sistem Tepsisi, Sessiz Tam Ekran Odaklama & Çift Dil (`TR` / `EN`)**:
   - Uygulama zaten açıkken tekrar başlatılırsa uyarı çıkarmadan mevcut pencereyi tam ekran öne getirir; çarpı (`X`) ile kapatıldığında sistem tepsisine yerleşir.
 
+### Yenilikler (v0.9.0)
+
+- **Çoklu Arama Index'leri:** Sağ üstteki index menüsünden İş, Okul, Ev veya geçici bir index oluşturup her birine ayrı klasörler ekleyin; aramalar seçili index içinde yapılır.
+- **Tüm Indexlerde Arama:** Menüden **Tüm indexler** seçilerek tüm index'lerde birlikte arama yapılır; sonuçlarda kaynağın index rozeti görünür ve önizleme çalışır.
+- **Tek Onayla Index Silme:** Aktif index'in yanındaki çöp kutusu düğmesi yalnızca o index'in arama veritabanını siler; orijinal dosyalarınıza dokunulmaz.
+- **Taşınabilir Veri:** Mevcut `mimoscan.db` otomatik olarak **Genel** index'ine taşınır; her index `MimoScanIndex/indexes/<index-id>/index.db` altında saklanır.
+
 ### Kurulum ve Kullanım (Türkçe)
 
-1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.8.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
+1. [Releases](https://github.com/mesutde/MimoScan/releases) sayfasından **`MimoScan_0.9.0_x64-setup.exe`** kurulum dosyasını (veya taşınabilir `mimoscan.exe`'yi) indirin.
 2. Kurulumu çalıştırın ve açılan ekranda **Klasör Ekle** butonuyla taranacak klasörleri, **Ayarlar** butonuyla OCR / Büyük Dosya / Web Sunucu ayarlarını yapın.
 3. İndeks veritabanı portable olarak uygulama yanındaki `MimoScanIndex/` klasöründe tutulur; dilediğiniz bilgisayara klasörüyle kopyalayabilirsiniz.
 
@@ -78,7 +89,7 @@
 - **Arama Deneyimi:** Sonuç listesi içinde filtreleme (`Ctrl+Shift+F`), arama önerileri/otomatik tamamlama (geçmiş, kayıtlı aramalar, akıllı `@` kısayolları, dosya adları) ve iptal edilebilir ilerlemeli arama.
 - **MCP Streamable HTTP:** `POST /mcp`, `DELETE /mcp` ve `Mcp-Session-Id` oturumları; sürüm müzakeresi (`2025-06-18`, `2025-03-26`, `2024-11-05`); `mimoscan.*` araç adları (eski adlar uyumluluk için korunur).
 - **Erişilebilirlik & Tema:** Modal odak tuzağı/Esc, ARIA etiketleri, azaltılmış hareket desteği, koyu/açık tema değişkenleri ve dile duyarlı sistem tepsisi menüsü.
-- **Veritabanı adı:** `MimoScanIndex/mimoscan.db` (eski `anytext.db` otomatik olarak taşınır).
+- **Veritabanı yapısı:** Her index `MimoScanIndex/indexes/<index-id>/index.db` altında ayrı tutulur; mevcut `MimoScanIndex/mimoscan.db` ilk açılışta otomatik olarak **Genel** index'ine taşınır (eski `anytext.db` de otomatik taşınır).
 - **Otomatik Güncelleme:** Tauri Updater altyapısı ve imzalı release workflow'u eklendi; uygulama içinden güncelleme kontrolü, indirme ilerlemesi ve yeniden başlatma. İmza anahtarları ve Authenticode sertifikası için bkz. [`docs/SIGNING.md`](docs/SIGNING.md).
 - **Dağıtım:** Kurulum dosyası tamamen çevrimdışı kurulum için WebView2 offline installer paketler; GitHub Releases üzerinden yayınlanır.
 
@@ -110,8 +121,19 @@
   - **Zero-Browser Native PDF Engine**: Renders `.xlsx`/`.csv` spreadsheets as styled striped PDF tables, preserves readable original `.pdf` pages verbatim when merging, and automatically runs OCR on scanned unreadable `.pdf` documents.
 - **Streaming Incremental Sync & Built-in Local/LAN Web + MCP Server**:
   - Indexed batches flush immediately to SQLite WAL so interrupted scans resume without re-indexing completed files. Share a browser UI + `/rpc` / `/mcp` endpoints over LAN or tunnels.
+- **Multiple Search Indexes (Work / School / Home / Temp) & Cross-Index Search**:
+  - Create separate named indexes from the top-right index menu, each with its own folder list and search database; search only the selected index or switch to **All indexes** to search across every index together.
+  - Results in **All indexes** mode carry a source-index badge, and previews and file actions work across indexes.
+  - The trash button next to the active index deletes it after a single confirmation; only its search database is removed and **your original files and folders are never touched**. App settings (OCR, web server, language) are shared by all indexes.
 - **Windows Tray Integration**:
   - Clicking `X` minimizes to the Windows System Tray with a notification tip; press **`Ctrl + Alt + F`** anytime to bring it back, or right-click the tray icon to quit completely.
+
+### What's New in v0.9.0
+
+- **Multiple Search Indexes:** Create named indexes (Work, School, Home, Temporary, ...) from the top-right index menu, each with its own folder list and search database.
+- **Cross-Index Search:** Switch to **All indexes** to search every index together; results carry a source-index badge and previews work across indexes.
+- **One-Click Index Deletion:** The trash button next to the active index deletes only that index's search database after a single confirmation; original files are never touched.
+- **Portable Storage:** Each index lives in `MimoScanIndex/indexes/<index-id>/index.db`; an existing `mimoscan.db` is migrated automatically into the **Genel** index.
 
 ### What's New in v0.8.0
 
@@ -125,7 +147,7 @@
 - **MCP Streamable HTTP:** Session-based `/mcp` endpoint (`POST`/`DELETE`), protocol version negotiation, and consistent `mimoscan.*` tool names (legacy aliases kept).
 - **Accessibility, Theme & Tray:** Modal focus trap/Esc handling, ARIA labels, reduced-motion support, theme variables, and localized tray menu/notifications.
 - **Auto Update:** Tauri Updater integration with signed release artifacts and in-app update checks. See [`docs/SIGNING.md`](docs/SIGNING.md).
-- **Database:** Index file is now `MimoScanIndex/mimoscan.db` (existing `anytext.db` is migrated automatically).
+- **Database:** Each index lives in `MimoScanIndex/indexes/<index-id>/index.db`; an existing `MimoScanIndex/mimoscan.db` is migrated automatically into the first **Genel** index (legacy `anytext.db` is migrated as well).
 
 ---
 

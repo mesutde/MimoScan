@@ -1,15 +1,17 @@
 pub mod commands;
+pub mod index_registry;
+mod session;
 
 use crate::commands::{AppState, GLOBAL_HOTKEY_ENABLED};
+use crate::index_registry::IndexRegistry;
+use crate::session::open_session;
 use mimoscan_engine::db::IndexDb;
-use mimoscan_engine::http_api::HttpApiService;
-use mimoscan_engine::indexer::IndexerService;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
@@ -42,7 +44,7 @@ fn remove_instance_lock() {
     let _ = std::fs::remove_file(instance_lock_path());
 }
 
-fn append_log(msg: &str) {
+pub(crate) fn append_log(msg: &str) {
     let dir = preferred_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("app.log");
@@ -482,15 +484,16 @@ fn setup_system_tray(app: &tauri::App, data_dir_str: String, lang: &str) -> Resu
             }
             "sync" => {
                 let state = app.state::<AppState>();
-                state.indexer.start_background_sync(None);
+                state.indexer().start_background_sync(None);
             }
             "open_index" => {
                 let _ = commands::open_folder_native(data_dir_str.clone());
             }
             "quit" => {
                 let state = app.state::<AppState>();
-                state.indexer.cancel_sync();
-                state.db.checkpoint_wal();
+                let current = state.current();
+                current.indexer.cancel_sync();
+                current.db.checkpoint_wal();
                 remove_instance_lock();
                 app.exit(0);
             }
@@ -542,7 +545,7 @@ pub fn run() {
                     let lang = window
                         .app_handle()
                         .state::<AppState>()
-                        .db
+                        .db()
                         .get_settings()
                         .map(|s| s.ui_language)
                         .unwrap_or_else(|_| "tr".to_string());
@@ -556,74 +559,44 @@ pub fn run() {
             append_log("setup() başladı");
             let data_dir = preferred_data_dir();
             let data_dir_str = data_dir.to_string_lossy().to_string();
-            let db_path = data_dir.join("mimoscan.db");
-            migrate_legacy_db_if_needed(&db_path, app);
-            append_log(&format!("DB açılıyor: {}", db_path.display()));
+            let legacy_db_path = data_dir.join("mimoscan.db");
+            // Eski sürümlerin taşınabilir/local veritabanını yalnızca ilk kurulumda
+            // data_dir/mimoscan.db'ye getir; IndexRegistry bunu "Genel" index'ine taşır.
+            if !data_dir.join("indexes.json").exists() {
+                migrate_legacy_db_if_needed(&legacy_db_path, app);
+            }
 
-            let db = Arc::new(IndexDb::open(db_path)?);
-            let handle_search = app.handle().clone();
-            db.set_search_progress_callback(Arc::new(move |ev| {
-                let _ = handle_search.emit("search-progress", ev);
-            }));
-            let indexer = Arc::new(IndexerService::new(Arc::clone(&db)));
-            let handle_preview = app.handle().clone();
-            indexer.set_scan_preview_callback(Arc::new(move |ev| {
-                let _ = handle_preview.emit("scan-preview-progress", ev);
-            }));
-            let http_api = Arc::new(HttpApiService::new(Arc::clone(&db), Arc::clone(&indexer)));
+            let registry = IndexRegistry::load_or_init(&data_dir)?;
+            let active_id = registry.active_id().to_string();
+            let db_path = registry
+                .db_path_for(&active_id)
+                .ok_or_else(|| format!("Aktif index bulunamadı: {active_id}"))?;
 
-            let handle_prog = app.handle().clone();
-            indexer.set_progress_callback(Arc::new(move |ev| {
-                let _ = handle_prog.emit("index-progress", ev);
-            }));
-
-            let handle_log = app.handle().clone();
-            indexer.set_log_callback(Arc::new(move |entry| {
-                let _ = handle_log.emit("index-log", entry);
-            }));
-
-            let settings = db.get_settings().unwrap_or_default();
+            let session = open_session(app.handle(), &active_id, db_path)?;
+            let settings = session.db.get_settings().unwrap_or_default();
             GLOBAL_HOTKEY_ENABLED.store(settings.global_hotkey_enabled, Ordering::Relaxed);
 
-            if settings.watch_enabled {
-                if let Err(e) = indexer.restart_watcher() {
-                    append_log(&format!("Watcher başlatılamadı: {e}"));
-                }
-            }
-
-            if settings.http_api_enabled {
-                if let Err(e) = http_api.restart(
-                    true,
-                    settings.http_api_port,
-                    settings.http_bind_all,
-                    settings.http_access_token.clone(),
-                ) {
-                    append_log(&format!("Web/HTTP sunucusu başlatılamadı: {e}"));
-                } else {
-                    let (_, local_url, lan_url) = http_api.is_running();
-                    append_log(&format!("Web/HTTP sunucusu dinliyor: {local_url} {lan_url}"));
-                }
-            }
-
-            indexer.start_scheduler();
-
-            let has_roots = db
+            let has_roots = session
+                .db
                 .list_roots()
                 .map(|r| r.iter().any(|item| item.enabled))
                 .unwrap_or(false);
 
             if has_roots
                 && (settings.auto_sync_on_startup
-                    || (settings.ocr_enabled && db.has_pending_ocr_work()))
+                    || (settings.ocr_enabled && session.db.has_pending_ocr_work()))
             {
                 append_log("İndekslenmemiş / OCR bekleyen dosyalar için artımlı senkronizasyon başlatılıyor...");
-                indexer.start_background_sync(None);
+                session.indexer.start_background_sync(None);
             }
 
             app.manage(AppState {
-                db,
-                indexer,
-                http_api,
+                data_dir,
+                registry: Mutex::new(registry),
+                session: RwLock::new(session),
+                switch_lock: Mutex::new(()),
+                extra_search_dbs: Mutex::new(Vec::new()),
+                all_search_epoch: AtomicU64::new(0),
             });
 
             start_instance_ipc_listener(app.handle().clone());
@@ -702,6 +675,10 @@ pub fn run() {
             commands::reveal_in_explorer_native,
             commands::open_folder_native,
             commands::read_image_preview,
+            commands::list_indexes,
+            commands::create_index,
+            commands::switch_index,
+            commands::delete_index,
         ])
         .run(tauri::generate_context!());
 

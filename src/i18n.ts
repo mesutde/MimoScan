@@ -152,11 +152,33 @@ export const TRANSLATIONS = {
     watchOn: "Canlı İzleme: Aktif",
     watchOff: "Canlı İzleme: Kapalı",
     apiOn: "Web / HTTP: Açık",
-    dedicationBefore:
-      "Bazen küçük bir katkının, bir başkasının hayatında büyük kolaylıklar sağlayabileceğine inanıyorum. Bu düşünceyle, Kamuran Hanım'ın belgelerine ve arşivine daha kolay ulaşabilmesine yardımcı olmak amacıyla bu yazılımı geliştirdim. Tamamen ücretsiz ve ",
-    dedicationLinkText: "açık kaynaklı",
-    dedicationAfter:
-      " olarak herkesin kullanımına sunduğum bu çalışmanın güzel ve hayırlı işlere vesile olmasını temenni ediyorum. Allah kendisine sağlık, afiyet, huzur ve hayırlı ömürler nasip etsin. Dualarınızı eksik etmeyin.",
+    // Çoklu index
+    indexMenuTitle: "Arama Index'leri",
+    indexSwitcherTitle: "Hangi index'te arama yapılacağını seçin",
+    indexAllScope: "Tüm indexler",
+    indexAllHint: "Tüm indexlerde birlikte ara",
+    indexActiveBadge: "aktif",
+    indexActiveLabel: (name: string) => `Aktif index: ${name}`,
+    indexMeta: (files: number, size: string) =>
+      `${files.toLocaleString("tr-TR")} dosya • ${size}`,
+    indexNewBtn: "Yeni index oluştur",
+    indexNamePlaceholder: "Index adı (örn: İş, Okul, Geçici)",
+    indexNameSuggestions: ["İş", "Okul", "Ev", "Geçici"],
+    indexCreateBtn: "Oluştur",
+    indexDeleteTooltip: (name: string) => `Aktif index'i sil: ${name}`,
+    indexDeleteBtn: "Index'i Sil",
+    indexDeleteTitle: (name: string) => `"${name}" index'i silinsin mi?`,
+    indexDeleteMessage: (name: string, files: number, size: string) =>
+      `"${name}" index'i ve içindeki arama kayıtları (${files.toLocaleString("tr-TR")} dosya, ${size}) kalıcı olarak silinecek.`,
+    indexDeleteWarning:
+      "Orijinal dosyalarınıza ve klasörlerinize dokunulmaz. Yalnızca bu index'e ait arama veritabanı silinir.",
+    indexDeletedToast: (name: string) =>
+      `"${name}" index'i silindi. Orijinal dosyalarınız yerinde.`,
+    indexSwitchedToast: (name: string) => `"${name}" index'ine geçildi.`,
+    indexCreatedToast: (name: string) =>
+      `"${name}" index'i oluşturuldu. Klasör ekleyerek başlayın.`,
+    indexSwitching: "Index değiştiriliyor...",
+    indexDeleting: "Index siliniyor...",
     // Table columns
     thName: "Dosya Adı",
     thExt: "Tür",
@@ -602,11 +624,33 @@ export const TRANSLATIONS = {
     watchOn: "Live Watch: Active",
     watchOff: "Live Watch: Off",
     apiOn: "Web / HTTP: On",
-    dedicationBefore:
-      "I believe that sometimes even a small contribution can bring great ease to someone else's life. With this thought, I developed this software to help Kamuran Hanım reach her documents and archives more easily. Offered completely free and ",
-    dedicationLinkText: "open-source",
-    dedicationAfter:
-      " for everyone's benefit — may this work serve good and meaningful causes. May God grant her health, well-being, peace, and a blessed life.",
+    // Multiple indexes
+    indexMenuTitle: "Search Indexes",
+    indexSwitcherTitle: "Choose which index to search in",
+    indexAllScope: "All indexes",
+    indexAllHint: "Search across all indexes together",
+    indexActiveBadge: "active",
+    indexActiveLabel: (name: string) => `Active index: ${name}`,
+    indexMeta: (files: number, size: string) =>
+      `${files.toLocaleString("en-US")} files • ${size}`,
+    indexNewBtn: "Create new index",
+    indexNamePlaceholder: "Index name (e.g. Work, School, Temp)",
+    indexNameSuggestions: ["Work", "School", "Home", "Temporary"],
+    indexCreateBtn: "Create",
+    indexDeleteTooltip: (name: string) => `Delete active index: ${name}`,
+    indexDeleteBtn: "Delete Index",
+    indexDeleteTitle: (name: string) => `Delete index "${name}"?`,
+    indexDeleteMessage: (name: string, files: number, size: string) =>
+      `Index "${name}" and its search records (${files.toLocaleString("en-US")} files, ${size}) will be permanently deleted.`,
+    indexDeleteWarning:
+      "Your original files and folders are not touched. Only this index's search database is deleted.",
+    indexDeletedToast: (name: string) =>
+      `Index "${name}" deleted. Your original files remain untouched.`,
+    indexSwitchedToast: (name: string) => `Switched to index "${name}".`,
+    indexCreatedToast: (name: string) =>
+      `Index "${name}" created. Add a folder to get started.`,
+    indexSwitching: "Switching index...",
+    indexDeleting: "Deleting index...",
     // Table columns
     thName: "Name",
     thExt: "Type",
